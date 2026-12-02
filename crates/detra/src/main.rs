@@ -64,7 +64,8 @@ trace:    prints the token ids of the prompt and of the greedy continuation, and
           --messages takes a conversation instead, as a JSON list of
           {\"role\": ..., \"content\": ...} objects in the chat API's format.
 
-$DETRA_THREADS sets the number of threads. It changes the speed, never the output.";
+$DETRA_THREADS sets the number of threads, and $DETRA_GPU=0 turns off the GPU
+(Metal, macOS only). Both change the speed, never the output.";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -177,6 +178,15 @@ fn model_path(explicit: Option<&String>) -> Result<(PathBuf, Option<&'static str
     Ok((pull::installed(name)?, Some(name)))
 }
 
+/// Whether to use the GPU: unless `$DETRA_GPU` is `0`.
+fn gpu() -> Result<bool, String> {
+    match env_var("DETRA_GPU").as_deref() {
+        None | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(v) => Err(format!("invalid DETRA_GPU: {v} (use 0 or 1)")),
+    }
+}
+
 fn threads() -> Result<usize, String> {
     if cfg!(target_family = "wasm") {
         return Ok(1);
@@ -253,6 +263,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         return Err(USAGE.into());
     };
     let threads = threads()?;
+    let gpu = gpu()?;
     let max_tokens = o.max_tokens.map(|n| n as usize);
     match (command.to_str().unwrap_or(""), positional) {
         ("pull", [] | [_]) => {
@@ -286,6 +297,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 max_new_tokens: max_tokens.unwrap_or(usize::MAX),
                 sample: o.sample,
                 threads,
+                gpu,
             };
             // Print the text as it is generated. Each step decodes everything shown so
             // far and writes what is new, so the bytes are exactly those of decoding the
@@ -315,6 +327,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 max_new_tokens: max_tokens.unwrap_or(16),
                 sample: SampleParams::GREEDY,
                 threads,
+                gpu,
             };
             let mut first_logits: Option<Vec<i32>> = None;
             let (tokens, generated_from) = match &o.messages {
@@ -326,7 +339,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
                     let list: Vec<(Role, &[u8])> = messages.iter().map(|(r, c)| (*r, c.as_bytes())).collect();
                     let mut tokens = chat_tokens(&m, &tokenizer, &list).map_err(|e| e.to_string())?;
                     let prompt_len = tokens.len();
-                    let mut session = Session::new(Arc::clone(&m), threads);
+                    let mut session = Session::new(Arc::clone(&m), threads, gpu);
                     let want_logits = params.max_new_tokens > 0 && prompt_len < m.seq_len;
                     feed_prompt(&mut session, &tokens, want_logits, |_, logits| {
                         if !logits.is_empty() {
@@ -377,7 +390,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
                     seed: i as u64,
                 };
                 for (mode, sample) in [("greedy", SampleParams::GREEDY), ("sample", sampled)] {
-                    let params = GenParams { max_new_tokens, sample, threads };
+                    let params = GenParams { max_new_tokens, sample, threads, gpu };
                     // A rejected prompt is an outcome too: it must be rejected everywhere.
                     match run_digest(&m, line, &params) {
                         Ok((digest, out)) => {
@@ -411,7 +424,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             let name = "detra".to_string();
             eprintln!("Serving model `{name}` (sha256 {}) at http://{addr}/v1", &hex(&id)[..16]);
             let allow_origin = o.allow_origin;
-            serve(listener, Config { model: m, model_id: id, name, threads, allow_origin, log: true, record });
+            serve(listener, Config { model: m, model_id: id, name, threads, gpu, allow_origin, log: true, record });
             Ok(())
         }
         _ => Err(USAGE.into()),

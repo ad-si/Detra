@@ -6,9 +6,11 @@
 //! - No floating point anywhere in this crate (enforced by `make lint`).
 //! - Every operation that may overflow uses explicit wrapping arithmetic, so debug and
 //!   release builds agree. Plain operators are only used where overflow is impossible.
-//! - No dependence on pointer width, endianness, hash-map iteration order, or threads.
+//! - No dependence on pointer width, endianness, hash-map iteration order, threads, or
+//!   whether the GPU is used.
 //! - Right shifts of signed values are arithmetic (floor); `/` truncates toward zero.
-#![forbid(unsafe_code)]
+// Only `gpu` (calls into Metal) contains unsafe code.
+#![deny(unsafe_code)]
 #![deny(clippy::float_arithmetic, clippy::float_cmp)]
 
 pub mod chat;
@@ -16,6 +18,7 @@ pub mod engine;
 pub mod exact;
 pub mod fixed;
 pub mod generate;
+pub mod gpu;
 pub mod json;
 pub mod model;
 pub mod pool;

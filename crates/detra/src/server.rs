@@ -45,6 +45,8 @@ pub struct Config {
     pub name: String,
     /// Number of threads. Affects speed only.
     pub threads: usize,
+    /// Use the GPU if there is one. Affects speed only.
+    pub gpu: bool,
     /// Web origin that may use the server from a browser, or `*` for any. Pages
     /// served from this machine are always allowed.
     pub allow_origin: Option<String>,
@@ -562,7 +564,7 @@ impl Server<'_> {
         let best = (0..kept.len()).filter(|&i| usable(&kept[i])).max_by_key(|&i| kept[i].0.len());
         match best {
             Some(i) => kept.remove(i).1,
-            None => Session::new(Arc::clone(&self.config.model), self.config.threads),
+            None => Session::new(Arc::clone(&self.config.model), self.config.threads, self.config.gpu),
         }
     }
 
@@ -581,7 +583,7 @@ impl Server<'_> {
         let messages: Vec<(Role, &[u8])> = chat.messages.iter().map(|(role, text)| (*role, text.as_bytes())).collect();
         let mut tokens = chat_tokens(model, &self.tokenizer, &messages).map_err(|e| (400, e.0))?;
         let prompt_len = tokens.len();
-        let params = GenParams { max_new_tokens: chat.max_tokens, sample: chat.sample, threads: self.config.threads };
+        let params = GenParams { max_new_tokens: chat.max_tokens, sample: chat.sample, threads: self.config.threads, gpu: self.config.gpu };
 
         // The id names the request: the model, the prompt and everything that
         // influences the reply.

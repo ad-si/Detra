@@ -8,15 +8,14 @@ use crate::tokenizer::Tokenizer;
 use crate::{err, Result};
 use std::sync::Arc;
 
-/// Number of prompt positions processed per forward call. Affects speed only.
-const PROMPT_BLOCK: usize = 64;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenParams {
     pub max_new_tokens: usize,
     pub sample: SampleParams,
     /// Number of threads. Affects speed only.
     pub threads: usize,
+    /// Use the GPU if there is one. Affects speed only.
+    pub gpu: bool,
 }
 
 /// What a forward step produced, for observers.
@@ -106,7 +105,7 @@ pub fn feed_prompt(
     }
     // The prompt is fed in blocks; this gives the same result as token by token.
     while pos < tokens.len() {
-        let end = (pos + PROMPT_BLOCK).min(tokens.len());
+        let end = (pos + session.prompt_block()).min(tokens.len());
         session.feed(&tokens[pos..end], want_logits && end == tokens.len())?;
         let last = end - pos - 1;
         for (i, hidden) in session.hidden().chunks_exact(dim).enumerate() {
@@ -182,7 +181,7 @@ pub fn generate(
     tokens.extend(&model.suffix);
     check_prompt(model, &tokens)?;
     let prompt_len = tokens.len();
-    let mut session = Session::new(Arc::clone(model), params.threads);
+    let mut session = Session::new(Arc::clone(model), params.threads, params.gpu);
     let want_logits = params.max_new_tokens > 0 && prompt_len < model.seq_len;
     feed_prompt(&mut session, &tokens, want_logits, |hidden, logits| {
         observe(Step { hidden, logits, text: &tokens[text_range.clone()], generated: &[] });

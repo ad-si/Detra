@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use std::thread::JoinHandle;
 
 /// Selects one weight matrix of a model.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
     Wq(usize),
     Wk(usize),
@@ -33,7 +33,7 @@ pub enum Weight {
 }
 
 impl Weight {
-    fn get(self, m: &Model) -> &Tensor {
+    pub(crate) fn get(self, m: &Model) -> &Tensor {
         let attention = |l: usize| match &m.layers[l].mixer {
             Mixer::Attention(a) => a,
             Mixer::Delta(_) => unreachable!("layer {l} is not an attention layer"),

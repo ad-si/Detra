@@ -367,7 +367,7 @@ fn compare(ckpt_path: &str, model_path: &str, prompt: &str, max_new_tokens: usiz
     let c = read_checkpoint(ckpt_path)?;
     let bytes = std::fs::read(model_path).map_err(|e| format!("{model_path}: {e}"))?;
     let model = Arc::new(Model::from_bytes(&bytes).map_err(|e| e.to_string())?);
-    let params = GenParams { max_new_tokens, sample: SampleParams::GREEDY, threads: 1 };
+    let params = GenParams { max_new_tokens, sample: SampleParams::GREEDY, threads: 1, gpu: false };
     // The engine only computes logits from the last prompt position onward.
     let mut int_logits: Vec<Vec<i32>> = Vec::new();
     let out = generate(&model, prompt.as_bytes(), &params, |step| {

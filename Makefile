@@ -115,14 +115,18 @@ golden: models ## Regenerate the golden digests on this machine
 	target/release/detra digest golden/prompts.txt --model $(QWEN_4B) > $(GOLDEN_QWEN_4B)
 
 .PHONY: verify-native
-verify-native: models ## Native release build against the golden digests
+verify-native: models ## Native release build against the golden digests (with the GPU, if any, and without)
 	$(call check,target/release/detra,$(STORIES),$(GOLDEN_STORIES),native stories15M)
 	$(call check,target/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),native qwen3.5-2b)
 	$(call check,target/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),native qwen3.5-0.8b)
 	$(call check,target/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),native qwen3.5-4b)
-	$(call check,DETRA_THREADS=1 target/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),native qwen3.5-2b single-threaded)
-	$(call check,DETRA_THREADS=1 target/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),native qwen3.5-0.8b single-threaded)
-	$(call check,DETRA_THREADS=1 target/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),native qwen3.5-4b single-threaded)
+	$(call check,DETRA_GPU=0 target/release/detra,$(STORIES),$(GOLDEN_STORIES),native stories15M CPU only)
+	$(call check,DETRA_GPU=0 target/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),native qwen3.5-2b CPU only)
+	$(call check,DETRA_GPU=0 target/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),native qwen3.5-0.8b CPU only)
+	$(call check,DETRA_GPU=0 target/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),native qwen3.5-4b CPU only)
+	$(call check,DETRA_GPU=0 DETRA_THREADS=1 target/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),native qwen3.5-2b CPU only single-threaded)
+	$(call check,DETRA_GPU=0 DETRA_THREADS=1 target/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),native qwen3.5-0.8b CPU only single-threaded)
+	$(call check,DETRA_GPU=0 DETRA_THREADS=1 target/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),native qwen3.5-4b CPU only single-threaded)
 
 .PHONY: verify-debug
 verify-debug: models ## Unoptimized build with overflow checks enabled (small model)

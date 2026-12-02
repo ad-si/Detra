@@ -26,8 +26,9 @@ which varies with hardware, kernels, thread count, and batching.
 
 **Disadvantages:**
 
-- **Slower:** CPU only, about 3–5× slower generation
-  and 65–90× slower prompt processing than MLX on a GPU (see [Performance]).
+- **Slower:** about 3–5× slower generation (on the CPU)
+  and about 15–20× slower prompt processing (on the GPU, on macOS)
+  than MLX on a GPU (see [Performance]).
 - **Few models:** Only Qwen3.5-4B, Qwen3.5-2B, and Qwen3.5-0.8B.
 - **Limited features:** No tools, images, or thinking mode yet.
 
@@ -48,6 +49,12 @@ which varies with hardware, kernels, thread count, and batching.
   or the number of threads (`$DETRA_THREADS` changes the speed, never the output).
   Threads only ever compute independent blocks of wrapping integer sums,
   so neither their number nor their scheduling can affect a result.
+- On macOS the GPU (Metal) computes the matrix products of prompt processing
+  and the recurrence of the gated delta layers, with integer operations only.
+  Wrapping integer sums do not depend on the order of the additions,
+  so the GPU produces the same bits as the CPU.
+  `DETRA_GPU=0` turns it off, which changes the speed, never the output.
+  The GPU reads the weights in place (unified memory), so it needs no extra memory.
 - Sampling (temperature, top-k, top-p) is seeded and also integer-only.
 - The identity of a model is the SHA-256 of its converted `.dllm` file.
 - Converting a Qwen3.5 checkpoint is integer-only too, so it gives
@@ -221,7 +228,7 @@ The `verify` targets compare that output with the files in `golden/`:
 
 | Target                    | Checks                                                               |
 | ------------------------- | -------------------------------------------------------------------- |
-| `make verify-native`      | Native release build, all models (Qwen also single-threaded)         |
+| `make verify-native`      | Native release build, all models, with and without the GPU           |
 | `make verify-debug`       | Unoptimized build with overflow checks enabled (stories15M)          |
 | `make verify-x86_64`      | x86-64 build run under Rosetta, all models                           |
 | `make verify-wasm`        | WebAssembly (32-bit) build run under Node's WASI (stories15M)        |
@@ -260,7 +267,13 @@ Apple M4 Max (10 performance cores), greedy decoding,
 | Qwen3.5-0.8B | MLX (bfloat16, GPU)            | ~7800 tok/s | ~185 tok/s | 1.5 GiB     |
 
 Generation is limited by memory bandwidth (every token reads all weights once),
-prompt processing by integer multiply-accumulate throughput on the CPU.
+prompt processing by integer multiply-accumulate throughput.
+With the GPU (Metal, macOS), prompt processing is about 5× faster than on the CPU alone,
+and generation somewhat faster for the smaller models (the GPU computes the classifier).
+Apple GPUs have no integer matrix units (their matrix instructions are floating-point only),
+so the GPU kernels use plain 64-bit integer multiply-adds.
+A generated token still runs on the CPU, because sending each of its many small
+products to the GPU and waiting for the result costs more than it saves.
 
 
 ## Related

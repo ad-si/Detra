@@ -1,10 +1,12 @@
 //! End-to-end determinism tests on small synthetic models. The expected digests are
-//! constants: every platform, compiler, optimization level and thread count must
-//! reproduce them.
+//! constants: every platform, compiler, optimization level and thread count, with or
+//! without a GPU, must reproduce them.
 
 use detra::chat::{chat_tokens, Role};
 use detra::engine::Session;
 use detra::generate::{feed_prompt, run_digest, sample_tokens, GenParams};
+use detra::gpu::Gpu;
+use detra::pool::{Pool, Weight};
 use detra::model::{Attention, Chat, Delta, Layer, Mixer, Model, Tensor, Turn, Vocab};
 use detra::sample::{Rng, SampleParams};
 use detra::sha256::{hex, sha256};
@@ -307,12 +309,17 @@ fn bpe_tokenizer() {
 }
 
 fn digests(model: Model, prompt: &[u8], threads: usize) -> (String, String) {
+    digests_with(model, prompt, threads, true)
+}
+
+fn digests_with(model: Model, prompt: &[u8], threads: usize, gpu: bool) -> (String, String) {
     let model = Arc::new(model);
-    let greedy = GenParams { max_new_tokens: 14, sample: SampleParams::GREEDY, threads };
+    let greedy = GenParams { max_new_tokens: 14, sample: SampleParams::GREEDY, threads, gpu };
     let sampled = GenParams {
         max_new_tokens: 14,
         sample: SampleParams { temperature_q16: 52_429, top_k: 20, top_p_q16: 58_982, seed: 42 },
         threads,
+        gpu,
     };
     let (g, g_out) = run_digest(&model, prompt, &greedy).unwrap();
     let (s, s_out) = run_digest(&model, prompt, &sampled).unwrap();
@@ -401,6 +408,82 @@ fn thread_count_does_not_change_the_result() {
     let one = digests(model.clone(), b"the and then", 1);
     for threads in [2, 3, 8] {
         assert_eq!(digests(model.clone(), b"the and then", threads), one);
+    }
+}
+
+/// The GPU, where there is one. On macOS there must be one, so that the tests below
+/// cannot pass by quietly running everything on the CPU.
+fn gpu(model: &Arc<Model>) -> Option<Gpu> {
+    let gpu = Gpu::new(model);
+    assert!(gpu.is_some() || !cfg!(target_os = "macos") || cfg!(miri), "Metal should be available on macOS");
+    gpu
+}
+
+/// Matrix products on the GPU equal those on the CPU bit for bit: both encodings,
+/// weights and inputs at the extremes (sums wrap), every kernel (few and many input
+/// vectors), and shapes that do not fill the kernels' tiles.
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot call into Metal")]
+fn gpu_products_equal_cpu_products() {
+    let large = |mut model: Model| {
+        let mut w = Weights(Rng::new(11));
+        let dim = model.dim;
+        model.hidden_dim = 1000;
+        for layer in &mut model.layers {
+            layer.w_gate = w.q24(1000 * dim).into();
+            layer.w_up = w.q24(1000 * dim).into();
+            layer.w_down = w.q24(dim * 1000).into();
+        }
+        model
+    };
+    let models = [
+        large(llama_like()),
+        packed(with_packable_weights(large(llama_like()))),
+        with_extreme_weights(large(llama_like()), 12),
+    ];
+    let mut rng = Rng::new(13);
+    for model in models {
+        let model = Arc::new(model);
+        let Some(mut gpu) = gpu(&model) else { return };
+        let pool = Pool::new(3);
+        for (weight, cols) in [(Weight::Gate(0), model.dim), (Weight::Down(1), 1000), (Weight::Classifier, model.dim)] {
+            for count in [1, 2, 4, 5, 63, 64, 65, 130] {
+                let x: Vec<i32> = (0..count * cols)
+                    .map(|_| match rng.next_u64() % 6 {
+                        0 => i32::MIN,
+                        1 => i32::MAX,
+                        _ => rng.next_u64() as i32,
+                    })
+                    .collect();
+                let x = Arc::new(x);
+                for shift in [1, 12, 24, 63] {
+                    let cpu = pool.matmul(&model, weight, &x, count, shift);
+                    let on_gpu = gpu.matmul(&[(weight, shift), (weight, 1)], &x, count).expect("the GPU should work");
+                    assert_eq!(on_gpu[0], cpu, "{weight:?}, {count} vectors, shift {shift}");
+                    assert_eq!(on_gpu[1], pool.matmul(&model, weight, &x, count, 1));
+                }
+            }
+        }
+    }
+}
+
+/// Whole runs with and without the GPU agree, for prompts long enough to use it (for
+/// the matrix products and the recurrence of gated delta layers).
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot call into Metal")]
+fn gpu_does_not_change_the_result() {
+    let prompt = b"the and then the 12 an the and the then and the an the 12 then the and";
+    for model in [
+        llama_like(),
+        qwen_like(),
+        qwen_like_grouped(),
+        packed(with_packable_weights(qwen_like())),
+        with_extreme_weights(qwen_like(), 14),
+    ] {
+        gpu(&Arc::new(model.clone()));
+        for threads in [1, 3] {
+            assert_eq!(digests_with(model.clone(), prompt, threads, true), digests_with(model.clone(), prompt, threads, false));
+        }
     }
 }
 
@@ -553,6 +636,7 @@ fn random_params(rng: &mut Rng) -> GenParams {
             seed: [0, 1, u64::MAX, 0xDEAD_BEEF][choose(4)],
         },
         threads: 1,
+        gpu: true,
     }
 }
 
@@ -630,7 +714,7 @@ fn corrupted_model_files_have_fixed_outcomes() {
             match Model::from_bytes(&damaged) {
                 Ok(model) => {
                     loaded += 1;
-                    let params = GenParams { max_new_tokens: 3, sample: SampleParams::GREEDY, threads: 1 };
+                    let params = GenParams { max_new_tokens: 3, sample: SampleParams::GREEDY, threads: 1, gpu: true };
                     match run_digest(&Arc::new(model), b"the and 12", &params) {
                         Ok((digest, _)) => all.update(&digest),
                         Err(e) => all.update(e.0.as_bytes()),
@@ -691,6 +775,7 @@ fn resumed_sessions_match_fresh_ones() {
         max_new_tokens: 6,
         sample: SampleParams { temperature_q16: 52_429, top_k: 20, top_p_q16: 58_982, seed: 9 },
         threads: 2,
+        gpu: true,
     };
     let first = chat_tokens(&model, &tok, &[(Role::User, b"the and")]).unwrap();
     let second = chat_tokens(
@@ -710,11 +795,11 @@ fn resumed_sessions_match_fresh_ones() {
         .unwrap();
         (tokens, logits)
     };
-    let fresh = run(&mut Session::new(Arc::clone(&model), 1), &second);
+    let fresh = run(&mut Session::new(Arc::clone(&model), 1, false), &second);
 
     // Keep a session after the first user message, use the original for something
     // else, and continue the fork with the second conversation.
-    let mut session = Session::new(Arc::clone(&model), 3);
+    let mut session = Session::new(Arc::clone(&model), 3, true);
     let shared = first.len() - model.chat.as_ref().unwrap().generation.len();
     feed_prompt(&mut session, &first[..shared], false, |_, _| {}).unwrap();
     let mut kept = session.fork();
@@ -763,6 +848,7 @@ fn start_recording_server(record: Option<Collected>) -> std::net::SocketAddr {
         model_id: [7; 32],
         name: "test".into(),
         threads: 2,
+        gpu: true,
         allow_origin: None,
         log: false,
         record: record.map(|r| Box::new(r) as Box<dyn std::io::Write + Send + Sync>),

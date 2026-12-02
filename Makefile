@@ -2,7 +2,8 @@
 #   qwen3.5-2b    Qwen3.5-2B (text part). The default model, installed by `make install`.
 #   qwen3.5-0.8b  Qwen3.5-0.8B (text part). About 2.3x faster, lower quality.
 #   qwen3.5-4b    Qwen3.5-4B (text part). Slower, higher quality.
-#   All three are converted by `detra convert`, the same integer-only converter `detra pull` uses.
+#   qwen3.5-9b    Qwen3.5-9B (text part). Slowest, highest quality.
+#   All four are converted by `detra convert`, the same integer-only converter `detra pull` uses.
 #   stories15M    15M-parameter Llama-style test model. Small enough to run under emulation,
 #                 so it is the one verified on every architecture. Not meant for actual use.
 # `install`, `serve` and `check-qwen` use $(QWEN_MODEL), e.g. `make install QWEN_MODEL=qwen3.5-0.8b`.
@@ -12,15 +13,18 @@ STORIES_TOK_URL := https://github.com/karpathy/llama2.c/raw/master/tokenizer.bin
 QWEN_2B_URL := https://huggingface.co/Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc
 QWEN_08B_URL := https://huggingface.co/Qwen/Qwen3.5-0.8B/resolve/2fc06364715b967f1860aea9cf38778875588b17
 QWEN_4B_URL := https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+QWEN_9B_URL := https://huggingface.co/Qwen/Qwen3.5-9B/resolve/c202236235762e1c871ad0ccb60c8ee5ba337b9a
 STORIES := models/stories15M.dllm
 QWEN := models/$(QWEN_MODEL).dllm
 QWEN_2B := models/qwen3.5-2b.dllm
 QWEN_08B := models/qwen3.5-0.8b.dllm
 QWEN_4B := models/qwen3.5-4b.dllm
+QWEN_9B := models/qwen3.5-9b.dllm
 GOLDEN_STORIES := golden/stories15M.digests
 GOLDEN_QWEN_2B := golden/qwen3.5-2b.digests
 GOLDEN_QWEN_08B := golden/qwen3.5-0.8b.digests
 GOLDEN_QWEN_4B := golden/qwen3.5-4b.digests
+GOLDEN_QWEN_9B := golden/qwen3.5-9b.digests
 RUST_IMAGE ?= rust:1-slim
 DATA_DIR := $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/detra
 MIRI_TEST := cargo +nightly miri test -p detra --test synthetic
@@ -96,6 +100,8 @@ $(eval $(call qwen_rules,qwen3.5-2b,$(QWEN_2B_URL),model.safetensors))
 $(eval $(call qwen_rules,qwen3.5-0.8b,$(QWEN_08B_URL),model.safetensors))
 $(eval $(call qwen_rules,qwen3.5-4b,$(QWEN_4B_URL),model.safetensors.index.json \
 	model.safetensors-00001-of-00002.safetensors model.safetensors-00002-of-00002.safetensors))
+$(eval $(call qwen_rules,qwen3.5-9b,$(QWEN_9B_URL),model.safetensors.index.json \
+	$(foreach i,1 2 3 4,model.safetensors-0000$(i)-of-00004.safetensors)))
 
 $(UCD)/UnicodeData.txt $(UCD)/PropList.txt:
 	mkdir -p $(UCD)
@@ -108,7 +114,7 @@ unicode-classes: $(UCD)/UnicodeData.txt $(UCD)/PropList.txt ## Regenerate the to
 	git diff --stat --exit-code crates/detra/src/unicode_classes.rs && echo "unicode_classes.rs: unchanged"
 
 .PHONY: models
-models: $(STORIES) $(QWEN_2B) $(QWEN_08B) $(QWEN_4B) ## Download all models, convert them and check all file hashes
+models: $(STORIES) $(QWEN_2B) $(QWEN_08B) $(QWEN_4B) $(QWEN_9B) ## Download all models, convert them and check all file hashes
 	cd models && shasum -a 256 -c SHA256SUMS
 
 .PHONY: golden
@@ -117,6 +123,7 @@ golden: models ## Regenerate the golden digests on this machine
 	target/release/detra digest golden/prompts.txt --model $(QWEN_2B) > $(GOLDEN_QWEN_2B)
 	target/release/detra digest golden/prompts.txt --model $(QWEN_08B) > $(GOLDEN_QWEN_08B)
 	target/release/detra digest golden/prompts.txt --model $(QWEN_4B) > $(GOLDEN_QWEN_4B)
+	target/release/detra digest golden/prompts.txt --model $(QWEN_9B) > $(GOLDEN_QWEN_9B)
 
 .PHONY: verify-native
 verify-native: models ## Native release build against the golden digests (with the GPU, if any, and without)
@@ -124,13 +131,16 @@ verify-native: models ## Native release build against the golden digests (with t
 	$(call check,target/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),native qwen3.5-2b)
 	$(call check,target/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),native qwen3.5-0.8b)
 	$(call check,target/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),native qwen3.5-4b)
+	$(call check,target/release/detra,$(QWEN_9B),$(GOLDEN_QWEN_9B),native qwen3.5-9b)
 	$(call check,DETRA_GPU=0 target/release/detra,$(STORIES),$(GOLDEN_STORIES),native stories15M CPU only)
 	$(call check,DETRA_GPU=0 target/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),native qwen3.5-2b CPU only)
 	$(call check,DETRA_GPU=0 target/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),native qwen3.5-0.8b CPU only)
 	$(call check,DETRA_GPU=0 target/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),native qwen3.5-4b CPU only)
+	$(call check,DETRA_GPU=0 target/release/detra,$(QWEN_9B),$(GOLDEN_QWEN_9B),native qwen3.5-9b CPU only)
 	$(call check,DETRA_GPU=0 DETRA_THREADS=1 target/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),native qwen3.5-2b CPU only single-threaded)
 	$(call check,DETRA_GPU=0 DETRA_THREADS=1 target/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),native qwen3.5-0.8b CPU only single-threaded)
 	$(call check,DETRA_GPU=0 DETRA_THREADS=1 target/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),native qwen3.5-4b CPU only single-threaded)
+	$(call check,DETRA_GPU=0 DETRA_THREADS=1 target/release/detra,$(QWEN_9B),$(GOLDEN_QWEN_9B),native qwen3.5-9b CPU only single-threaded)
 
 .PHONY: verify-debug
 verify-debug: models ## Unoptimized build with overflow checks enabled (small model)
@@ -144,6 +154,7 @@ verify-x86_64: models ## x86-64 build run under Rosetta
 	$(call check,target/x86_64-apple-darwin/release/detra,$(QWEN_2B),$(GOLDEN_QWEN_2B),x86_64 qwen3.5-2b)
 	$(call check,target/x86_64-apple-darwin/release/detra,$(QWEN_08B),$(GOLDEN_QWEN_08B),x86_64 qwen3.5-0.8b)
 	$(call check,target/x86_64-apple-darwin/release/detra,$(QWEN_4B),$(GOLDEN_QWEN_4B),x86_64 qwen3.5-4b)
+	$(call check,target/x86_64-apple-darwin/release/detra,$(QWEN_9B),$(GOLDEN_QWEN_9B),x86_64 qwen3.5-9b)
 
 .PHONY: verify-wasm
 verify-wasm: models ## WebAssembly (32-bit) build run under Node's WASI (small model)

@@ -33,7 +33,7 @@ Usage:
                [--model M]
   detra convert <checkpoint-dir> <out.dllm>
 
-Models: qwen3.5-2b (the default), qwen3.5-0.8b and qwen3.5-4b. A model M is one of
+Models: qwen3.5-2b (the default), qwen3.5-0.8b, qwen3.5-4b and qwen3.5-9b. A model M is one of
 these names or the path of a .dllm file. Without --model, $DETRA_MODEL is used, or else qwen3.5-2b.
 Installed models are in $XDG_DATA_HOME/detra (default ~/.local/share/detra).
 

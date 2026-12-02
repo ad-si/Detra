@@ -117,6 +117,13 @@ fn qwen_like_grouped() -> Model {
     qwen_like_with(2, 4, 0x354)
 }
 
+/// Like [`qwen_like`], with a classifier of its own (as in Qwen3.5-9B).
+fn qwen_like_untied() -> Model {
+    let mut model = qwen_like_with(2, 4, 0x359);
+    model.wcls = Some(Weights(Rng::new(0x359C)).q24(model.vocab_size * model.dim).into());
+    model
+}
+
 fn qwen_like_with(lin_k_heads: usize, lin_v_heads: usize, seed: u64) -> Model {
     qwen_like_shaped(lin_k_heads, lin_v_heads, seed, 16, 24)
 }
@@ -236,6 +243,7 @@ fn file_format_roundtrip() {
         (llama_like(), "47e350caca9b0ea72ca761292b85638bddd99a878ccf31bf8b1e47f2ded22ddd"),
         (qwen_like(), "e63cda358c7eb9265135b3e14e7fd78274970e4bd93e887b427ec5713bf8b861"),
         (qwen_like_grouped(), "cb51e8d2a6ca129450446cd145d409b48aa4232d350162b4b772e6e9864280e0"),
+        (qwen_like_untied(), "97eeb81113c2b16ca2d32e97b7ef3b3732bbfcb0c1f6fc42bba54e98d74deef1"),
         (compact(with_exceptions(with_packable_weights(qwen_like_wide()))), "403b523417b60bfe911c0853e72cd93f3131db17fc16a0f6acbd301d425446bf"),
     ] {
         let bytes = model.to_bytes().unwrap();
@@ -496,6 +504,7 @@ fn gpu_does_not_change_the_result() {
         llama_like(),
         qwen_like(),
         qwen_like_grouped(),
+        qwen_like_untied(),
         packed(with_packable_weights(qwen_like())),
         compact(with_exceptions(with_packable_weights(qwen_like_wide()))),
         with_extreme_weights(qwen_like(), 14),
@@ -516,6 +525,7 @@ fn gpu_sessions_equal_cpu_sessions() {
         llama_like(),
         qwen_like(),
         qwen_like_grouped(),
+        qwen_like_untied(),
         packed(with_packable_weights(qwen_like())),
         compact(with_exceptions(with_packable_weights(qwen_like_wide()))),
         with_extreme_weights(qwen_like(), 14),

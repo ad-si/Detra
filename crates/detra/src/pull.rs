@@ -32,7 +32,7 @@ pub struct Release {
 
 pub const DEFAULT: &str = "qwen3.5-2b";
 
-pub const RELEASES: [Release; 3] = [
+pub const RELEASES: [Release; 4] = [
     Release {
         name: "qwen3.5-2b",
         repo: "Qwen/Qwen3.5-2B",
@@ -116,6 +116,50 @@ pub const RELEASES: [Release; 3] = [
             },
         ],
         sha256: "8f7c7224a7e9e6eb30b5f0dc076570e21b83a5f13de2f06fbff8ce0bcdde6858",
+    },
+    Release {
+        name: "qwen3.5-9b",
+        repo: "Qwen/Qwen3.5-9B",
+        revision: "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+        files: &[
+            Download {
+                remote: "config.json",
+                local: "config.json",
+                size: 3126,
+                sha256: "d0883072e01861ed0b2d47be3c16c36a8e81c224c7ffaa310c6558fb3f932b05",
+            },
+            Download {
+                remote: "tokenizer.json",
+                local: "tokenizer.json",
+                size: 12_807_982,
+                sha256: "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+            },
+            Download {
+                remote: "model.safetensors-00001-of-00004.safetensors",
+                local: "model.safetensors-00001-of-00004.safetensors",
+                size: 5_276_436_216,
+                sha256: "db6f444b43d318c92f360a13a25561a6a65b10c0631b8ed305a426dbaa6c380e",
+            },
+            Download {
+                remote: "model.safetensors-00002-of-00004.safetensors",
+                local: "model.safetensors-00002-of-00004.safetensors",
+                size: 5_335_161_512,
+                sha256: "31c7d7e2dd5d207840b31cc59083c8f4c4718959149e0358c0364052bb9a0330",
+            },
+            Download {
+                remote: "model.safetensors-00003-of-00004.safetensors",
+                local: "model.safetensors-00003-of-00004.safetensors",
+                size: 5_368_717_440,
+                sha256: "7ec36ba3a4176a44c3c0876ad80c56a2f70c84bf008d82e9501df642f17dadec",
+            },
+            Download {
+                remote: "model.safetensors-00004-of-00004.safetensors",
+                local: "model.safetensors-00004-of-00004.safetensors",
+                size: 3_325_995_712,
+                sha256: "b62b0c4cd7e44edee103ee8f4fe225f246d5e768e07bfd5f25b63a8aa1fdd0c6",
+            },
+        ],
+        sha256: "TODO_CONVERTED_SHA256",
     },
 ];
 

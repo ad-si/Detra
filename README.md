@@ -28,7 +28,7 @@ which varies with hardware, kernels, thread count, and batching.
 
 - **Slower:** with the GPU (macOS), about 2× slower generation
   and about 10× slower prompt processing than MLX (see [Performance]).
-- **Few models:** Only Qwen3.5-4B, Qwen3.5-2B, and Qwen3.5-0.8B.
+- **Few models:** Only Qwen3.5-9B, Qwen3.5-4B, Qwen3.5-2B, and Qwen3.5-0.8B.
 - **Limited features:** No tools, images, or thinking mode yet.
 
 [Performance]: #performance
@@ -72,7 +72,8 @@ which varies with hardware, kernels, thread count, and batching.
 
 The supported models are [Qwen3.5-2B] (the default),
 [Qwen3.5-0.8B] (about 2.3× faster, lower quality),
-and [Qwen3.5-4B] (slower, higher quality),
+[Qwen3.5-4B] (slower, higher quality),
+and [Qwen3.5-9B] (slowest, highest quality),
 all text part only, thinking mode off.
 For testing, the 15M-parameter [stories15M] from [llama2.c] is also used:
 it is small enough to run under emulation, so it is verified on every architecture.
@@ -84,6 +85,7 @@ prompts should be in NFC to match the original Qwen tokenizer.
 [Qwen3.5-2B]: https://huggingface.co/Qwen/Qwen3.5-2B
 [Qwen3.5-0.8B]: https://huggingface.co/Qwen/Qwen3.5-0.8B
 [Qwen3.5-4B]: https://huggingface.co/Qwen/Qwen3.5-4B
+[Qwen3.5-9B]: https://huggingface.co/Qwen/Qwen3.5-9B
 [stories15M]: https://huggingface.co/karpathy/tinyllamas
 [llama2.c]: https://github.com/karpathy/llama2.c
 
@@ -159,7 +161,7 @@ detra serve [--port N] [--host H] [--allow-origin URL] [--model M]
 detra convert <checkpoint-dir> <out.dllm>
 ```
 
-A model `M` is a name (`qwen3.5-2b`, `qwen3.5-0.8b`, or `qwen3.5-4b`)
+A model `M` is a name (`qwen3.5-2b`, `qwen3.5-0.8b`, `qwen3.5-4b`, or `qwen3.5-9b`)
 or the path of a `.dllm` file.
 Without `--model`, `$DETRA_MODEL` is used, or else `qwen3.5-2b`.
 Models are installed in `$XDG_DATA_HOME/detra`
@@ -247,7 +249,7 @@ the x86-64, WASM, Miri, and `verify-docker` targets also run it on their archite
 from the Unicode Character Database (version pinned in the Makefile).
 `make check-qwen` (which needs [uv] for Python and PyTorch) compares the integer engine
 with the Hugging Face float implementation of Qwen3.5-2B
-(`QWEN_MODEL=qwen3.5-0.8b` or `QWEN_MODEL=qwen3.5-4b` for the others),
+(`QWEN_MODEL=qwen3.5-0.8b`, `qwen3.5-4b` or `qwen3.5-9b` for the others),
 including the chat template for multi-turn conversations.
 `make setup` installs the required Rust targets and components.
 Run `make help` for all targets.

@@ -396,9 +396,8 @@ pub fn convert(files: &Checkpoint, mut progress: impl FnMut(&str)) -> Result<Mod
     let config = json::parse(&read_file(&files.config)?)?;
     let cfg = member(&config, "text_config")?;
     let unsupported = |what: &str| Error(format!("unsupported model configuration: {what}"));
-    if !flag(cfg, "tie_word_embeddings")? {
-        return Err(unsupported("separate output embeddings"));
-    }
+    // Transformers reads this from the top level; Qwen3.5-9B has it only there.
+    let tied = flag(if config.get("tie_word_embeddings").is_some() { &config } else { cfg }, "tie_word_embeddings")?;
     if flag(cfg, "attention_bias")? {
         return Err(unsupported("attention bias"));
     }
@@ -497,6 +496,12 @@ pub fn convert(files: &Checkpoint, mut progress: impl FnMut(&str)) -> Result<Mod
         });
     }
     let final_norm = norm(&mut st, &format!("{lm}norm.weight"), dim)?;
+    let wcls = if tied {
+        None
+    } else {
+        progress("output embeddings");
+        Some(st.get("lm_head.weight")?.matrix(&[vocab_size, dim])?)
+    };
     drop(st);
     progress("RoPE tables");
     let (rope_cos, rope_sin) = rope_tables(theta, rotary_dim, seq_len)?;
@@ -585,7 +590,7 @@ pub fn convert(files: &Checkpoint, mut progress: impl FnMut(&str)) -> Result<Mod
         final_norm,
         rope_cos,
         rope_sin,
-        wcls: None,
+        wcls,
         tokens,
         vocab: Vocab::Bpe { special, merges, byte_tokens, classes: CLASSES.to_vec() },
         prefix: Vec::new(),

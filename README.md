@@ -26,9 +26,8 @@ which varies with hardware, kernels, thread count, and batching.
 
 **Disadvantages:**
 
-- **Slower:** about 3–5× slower generation (on the CPU)
-  and about 15–20× slower prompt processing (on the GPU, on macOS)
-  than MLX on a GPU (see [Performance]).
+- **Slower:** with the GPU (macOS), about 2× slower generation
+  and about 10× slower prompt processing than MLX (see [Performance]).
 - **Few models:** Only Qwen3.5-4B, Qwen3.5-2B, and Qwen3.5-0.8B.
 - **Limited features:** No tools, images, or thinking mode yet.
 
@@ -49,9 +48,10 @@ which varies with hardware, kernels, thread count, and batching.
   or the number of threads (`$DETRA_THREADS` changes the speed, never the output).
   Threads only ever compute independent blocks of wrapping integer sums,
   so neither their number nor their scheduling can affect a result.
-- On macOS the GPU (Metal) computes the matrix products of prompt processing
-  and the recurrence of the gated delta layers, with integer operations only.
-  Wrapping integer sums do not depend on the order of the additions,
+- On macOS the whole forward pass runs on the GPU (Metal), with integer operations only.
+  The kernels emulate the 128-bit arithmetic, the square roots and divisions of the norms,
+  and the fixed-point series of the nonlinear functions step by step as the CPU code does,
+  and wrapping integer sums do not depend on the order of the additions,
   so the GPU produces the same bits as the CPU.
   `DETRA_GPU=0` turns it off, which changes the speed, never the output.
   The GPU reads the weights in place (unified memory), so it needs no extra memory.
@@ -268,12 +268,14 @@ Apple M4 Max (10 performance cores), greedy decoding,
 
 Generation is limited by memory bandwidth (every token reads all weights once),
 prompt processing by integer multiply-accumulate throughput.
-With the GPU (Metal, macOS), prompt processing is about 5× faster than on the CPU alone,
-and generation somewhat faster for the smaller models (the GPU computes the classifier).
+The table shows the CPU alone (`DETRA_GPU=0`).
+With the GPU (Metal, macOS), which runs the whole forward pass and waits for it once per call,
+prompt processing is about 10× and generation 2–5× faster
+(measured on a busy machine: 2B about 260 vs. 25 tok/s prompt, 36–50 vs. 14 tok/s generation).
 Apple GPUs have no integer matrix units (their matrix instructions are floating-point only),
-so the GPU kernels use plain 64-bit integer multiply-adds.
-A generated token still runs on the CPU, because sending each of its many small
-products to the GPU and waiting for the result costs more than it saves.
+so the GPU kernels use plain 64-bit integer multiply-adds,
+and a generated token on 2B takes about 13 ms of GPU time,
+10 ms of which go to reading the weights.
 
 
 ## Related

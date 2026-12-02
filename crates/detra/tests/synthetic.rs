@@ -487,6 +487,58 @@ fn gpu_does_not_change_the_result() {
     }
 }
 
+/// Sessions on the GPU and on the CPU agree after every call, for blocks of every size,
+/// and when the state moves between them (forks, switching the GPU off and on).
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot call into Metal")]
+fn gpu_sessions_equal_cpu_sessions() {
+    for model in [
+        llama_like(),
+        qwen_like(),
+        qwen_like_grouped(),
+        packed(with_packable_weights(qwen_like())),
+        with_extreme_weights(qwen_like(), 14),
+    ] {
+        let model = Arc::new(model);
+        if gpu(&model).is_none() {
+            return;
+        }
+        let mut rng = Rng::new(17);
+        let tokens: Vec<u32> = (0..model.seq_len).map(|_| (rng.next_u64() % model.vocab_size as u64) as u32).collect();
+        let mut cpu = Session::new(Arc::clone(&model), 2, false);
+        let mut on_gpu = Session::new(Arc::clone(&model), 2, true);
+        let mut at = 0;
+        for (i, size) in [1, 3, 1, 16, 2, 1, 5, 1, 1, 2, 1, 2, 1, 1, 1, 1].into_iter().enumerate() {
+            let block = &tokens[at..at + size];
+            let want_logits = i % 3 != 2;
+            let expected = (cpu.feed(block, want_logits).unwrap().to_vec(), cpu.hidden().to_vec());
+            let got = (on_gpu.feed(block, want_logits).unwrap().to_vec(), on_gpu.hidden().to_vec());
+            assert_eq!(got, expected, "block {i} of {size} tokens at {at}");
+            // Blocks 6 and 7 are computed on the CPU (see below).
+            assert_eq!(on_gpu.on_gpu(), !(6..=7).contains(&i) && cfg!(target_os = "macos"), "block {i}");
+            at += size;
+            match i {
+                // The state moves to the CPU and back.
+                5 => on_gpu.set_gpu(false),
+                7 => on_gpu.set_gpu(true),
+                // A fork of a GPU session continues on the CPU; one of a CPU session on the GPU.
+                10 => {
+                    let mut fork = on_gpu.fork();
+                    fork.set_gpu(false);
+                    let mut cpu_fork = cpu.fork();
+                    cpu_fork.set_gpu(true);
+                    let rest = &tokens[at..at + 5];
+                    let (a, b) = (fork.feed(rest, true).unwrap().to_vec(), cpu_fork.feed(rest, true).unwrap().to_vec());
+                    assert_eq!(a, b);
+                    assert_eq!(fork.hidden(), cpu_fork.hidden());
+                    assert!(!fork.on_gpu() && (cpu_fork.on_gpu() || !cfg!(target_os = "macos")));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Every weight tensor of a model except the RoPE tables. Matrices must be unpacked.
 fn weight_tensors(model: &mut Model) -> Vec<&mut Vec<i32>> {
     fn wide(t: &mut Tensor) -> &mut Vec<i32> {

@@ -127,7 +127,7 @@ def main():
         raise SystemExit(__doc__)
     src, dllm = args[0], args[1]
     binary = args[2] if len(args) > 2 else "target/release/detra"
-    ours = bench_detra(binary, dllm, None, True, "detra integer (GPU + CPU)")
+    ours = bench_detra(binary, dllm, None, True, "detra integer (GPU)")
     bench_detra(binary, dllm, None, False, "detra integer (CPU, all threads)")
     bench_detra(binary, dllm, 1, False, "detra integer (CPU, 1 thread)")
     theirs = bench_mlx(src)

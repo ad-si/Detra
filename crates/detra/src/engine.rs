@@ -32,13 +32,6 @@ const TO_ACT: u32 = 24;
 const TO_RESIDUAL: u32 = 12;
 /// Shift that turns a Q44 product sum into a Q30 gate input.
 const TO_GATE: u32 = 14;
-/// Matrix products with this many input vectors run on the GPU (if there is one)...
-const GPU_MIN_COUNT: usize = 8;
-/// ...and so do those with fewer if the matrices have this many elements in total.
-const GPU_MIN_SIZE: usize = 1 << 27;
-/// From this many positions on, the recurrence of gated delta layers runs on the GPU
-/// (if there is one). For fewer, copying the memory there and back costs more.
-const GPU_DELTA_MIN: usize = GPU_MIN_COUNT;
 /// Epsilon of the L2 normalisation in gated delta layers: round(1e-6 * 2^40).
 const L2_EPS_Q40: u128 = 1_099_512;
 
@@ -46,7 +39,7 @@ const L2_EPS_Q40: u128 = 1_099_512;
 /// the sum of their squares and `eps_q32` the model's epsilon:
 /// `isqrt(scale(sum_sq + eps * n) / n)`, at least 1, where `scale` shifts from
 /// `2 * frac` to 60 fractional bits. All arithmetic wraps in `u128`.
-fn rms_q30(sum_sq: u128, n: usize, frac: u32, eps_q32: u32) -> i128 {
+pub(crate) fn rms_q30(sum_sq: u128, n: usize, frac: u32, eps_q32: u32) -> i128 {
     let eps = (eps_q32 as u128) << (2 * frac - 32);
     let num = sum_sq.wrapping_add(eps.wrapping_mul(n as u128));
     let scaled = if 2 * frac <= 60 { num << (60 - 2 * frac) } else { num >> (2 * frac - 60) };
@@ -112,8 +105,9 @@ fn add_to(x: &mut [i64], update: &[i64]) {
     }
 }
 
+/// What a layer remembers of the positions fed so far.
 #[derive(Clone)]
-enum LayerState {
+pub(crate) enum LayerState {
     /// Rotated keys and values of every past position, `kv_rows` each.
     Attention { keys: Arc<Vec<i32>>, vals: Arc<Vec<i32>> },
     /// `conv`: the last `conv_kernel - 1` inputs of the convolution, oldest first.
@@ -220,81 +214,6 @@ fn delta_head(
     }
 }
 
-/// The gated delta layer `l`.
-fn delta_layer(m: &Model, l: usize) -> &Delta {
-    match &m.layers[l].mixer {
-        Mixer::Delta(g) => g,
-        Mixer::Attention(_) => unreachable!("layer {l} is not a gated delta layer"),
-    }
-}
-
-/// [`delta_head`] for all value heads of layer `l` with the recurrence on the GPU.
-/// Returns the outputs per position and head, or `None` (with `memory` unchanged) if the
-/// GPU cannot run it.
-#[allow(clippy::too_many_arguments)]
-fn delta_on_gpu(
-    gpu: &mut Gpu,
-    pool: &Pool,
-    model: &Arc<Model>,
-    l: usize,
-    count: usize,
-    qkv: &Arc<Vec<i32>>,
-    z: &Arc<Vec<i32>>,
-    a: &Arc<Vec<i64>>,
-    b: &Arc<Vec<i64>>,
-    memory: &mut [Arc<Vec<i64>>],
-) -> Option<Vec<i32>> {
-    let m = &**model;
-    let (heads, k_heads, kd, vd) = (m.lin_v_heads, m.lin_k_heads, m.lin_k_dim, m.lin_v_dim);
-    let (key_dim, conv_dim, value_dim) = (m.lin_k(), m.conv_dim(), m.lin_v());
-    // Per position: keys and queries of every key head, then decay and beta of every
-    // value head. Positions are independent, so they are computed in parallel.
-    let stride = 2 * k_heads * kd + 2 * heads;
-    let (prep_model, prep_qkv, prep_a, prep_b) = (Arc::clone(model), Arc::clone(qkv), Arc::clone(a), Arc::clone(b));
-    let prepared = pool.map(count, true, true, move |t, out| {
-        let m = &*prep_model;
-        let at = &prep_qkv[t * conv_dim..(t + 1) * conv_dim];
-        let (mut key, mut query) = (vec![0i64; kd], vec![0i64; kd]);
-        let mut queries = Vec::with_capacity(k_heads * kd);
-        for kh in 0..k_heads {
-            key_query(m, at, kh, &mut key, &mut query);
-            out.extend_from_slice(&key);
-            queries.extend_from_slice(&query);
-        }
-        out.extend_from_slice(&queries);
-        for h in 0..heads {
-            let (decay, beta) = decay_beta(delta_layer(m, l), h, prep_a[t * heads + h], prep_b[t * heads + h]);
-            out.extend([decay, beta]);
-        }
-    });
-    let mut key = Vec::with_capacity(count * k_heads * kd);
-    let mut query = Vec::with_capacity(count * k_heads * kd);
-    let mut gates = Vec::with_capacity(count * heads);
-    let mut value = Vec::with_capacity(count * value_dim);
-    for (t, at) in prepared.chunks_exact(stride).enumerate() {
-        let (keys, rest) = at.split_at(k_heads * kd);
-        let (queries, pairs) = rest.split_at(k_heads * kd);
-        key.extend_from_slice(keys);
-        query.extend_from_slice(queries);
-        gates.extend_from_slice(pairs.as_chunks::<2>().0);
-        value.extend_from_slice(&qkv[t * conv_dim + 2 * key_dim..][..value_dim]);
-    }
-    let mut mem: Vec<i64> = memory.iter().flat_map(|head| head.iter().copied()).collect();
-    let core = gpu.delta((heads, k_heads, kd, vd), count, &mut mem, &key, &query, &gates, &value)?;
-    for (head, new) in memory.iter_mut().zip(mem.chunks_exact(kd * vd)) {
-        *head = Arc::new(new.to_vec());
-    }
-    // Normalise and gate what every head read, again position by position.
-    let (core, out_model, z) = (Arc::new(core), Arc::clone(model), Arc::clone(z));
-    let out = pool.map(count, true, true, move |t, out| {
-        for h in 0..heads {
-            let at = t * value_dim + h * vd;
-            head_output(&out_model, delta_layer(&out_model, l), &core[at..at + vd], &z[at..at + vd], out);
-        }
-    });
-    Some(out.into_iter().map(|v| v as i32).collect())
-}
-
 /// Hidden activation of the MLP from its gate and up projections (Q20):
 /// `saturate(round_shift(silu(saturate(gate)) * saturate(up), 20))`.
 fn mlp_hidden(gate: i64, up: i64) -> i64 {
@@ -347,7 +266,8 @@ pub struct Session {
     /// Created on first use, so that sessions kept for later hold no threads.
     pool: Option<Pool>,
     threads: usize,
-    /// Created on first use if `use_gpu` is set and there is a usable GPU.
+    /// Created on first use if `use_gpu` is set and there is a usable GPU. While there
+    /// is one, it holds the state of the layers and `states` is out of date.
     gpu: Option<Gpu>,
     use_gpu: bool,
     pos: usize,
@@ -398,6 +318,10 @@ impl Session {
     /// An independent copy of this session: both continue from
     /// the same position and give the same results as one session fed the same tokens.
     pub fn fork(&self) -> Session {
+        let mut states = self.states.clone();
+        if let Some(gpu) = &self.gpu {
+            gpu.save(&mut states, self.pos);
+        }
         Session {
             model: Arc::clone(&self.model),
             pool: None,
@@ -406,7 +330,7 @@ impl Session {
             use_gpu: self.use_gpu,
             pos: self.pos,
             sqrt_head_q16: self.sqrt_head_q16,
-            states: self.states.clone(),
+            states,
             hidden: self.hidden.clone(),
             logits: self.logits.clone(),
         }
@@ -424,6 +348,21 @@ impl Session {
         } else {
             64
         }
+    }
+
+    /// Whether to use the GPU (if there is one) from now on. Affects speed only.
+    pub fn set_gpu(&mut self, gpu: bool) {
+        if !gpu {
+            if let Some(gpu) = self.gpu.take() {
+                gpu.save(&mut self.states, self.pos);
+            }
+        }
+        self.use_gpu = gpu;
+    }
+
+    /// Whether the GPU computed the last call (and will compute the next one).
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
     }
 
     /// Number of tokens fed so far.
@@ -464,13 +403,23 @@ impl Session {
         if count == 0 {
             return Ok(&self.logits);
         }
-        let threads = self.threads;
-        self.pool.get_or_insert_with(|| Pool::new(threads));
         if self.use_gpu && self.gpu.is_none() {
-            self.gpu = Gpu::new(&m);
+            self.gpu = Gpu::new(&m).and_then(|mut gpu| gpu.load(&self.states, self.pos).map(|()| gpu));
             // Without a GPU, do not look for one again.
             self.use_gpu = self.gpu.is_some();
         }
+        if let Some(gpu) = &mut self.gpu {
+            if let Some((hidden, logits)) = gpu.forward(tokens, self.pos, want_logits) {
+                (self.hidden, self.logits) = (hidden, logits);
+                self.pos += count;
+                return Ok(&self.logits);
+            }
+            // The GPU failed and left the state as it was: continue on the CPU.
+            eprintln!("The GPU failed; continuing on the CPU.");
+            self.set_gpu(false);
+        }
+        let threads = self.threads;
+        self.pool.get_or_insert_with(|| Pool::new(threads));
         let d = m.dim;
         let mut x = vec![0i64; count * d];
         for (xs, &token) in x.chunks_exact_mut(d).zip(tokens) {
@@ -488,10 +437,7 @@ impl Session {
             add_to(&mut x, &mixed);
 
             let xn = self.norm(&x, &layer.norm2, count);
-            let hidden = match self.on_gpu(&[(Weight::Gate(l), TO_ACT), (Weight::Up(l), TO_ACT)], &xn, count) {
-                Some(gate_up) => self.mlp_hidden_all(gate_up),
-                None => self.pool().matmul_pair(&m, (Weight::Gate(l), Weight::Up(l)), &xn, count, TO_ACT, mlp_hidden),
-            };
+            let hidden = self.pool().matmul_pair(&m, (Weight::Gate(l), Weight::Up(l)), &xn, count, TO_ACT, mlp_hidden);
             let hidden = Arc::new(hidden.into_iter().map(|v| v as i32).collect());
             let [down] = self.matmuls([(Weight::Down(l), TO_RESIDUAL)], &hidden, count);
             add_to(&mut x, &down);
@@ -508,44 +454,9 @@ impl Session {
     }
 
     /// Products of weight matrices with the same `count` input vectors `x`, every row
-    /// sum shifted right by the matrix's shift (rounded). On the GPU if there is one.
-    fn matmuls<const N: usize>(&mut self, jobs: [(Weight, u32); N], x: &Arc<Vec<i32>>, count: usize) -> [Vec<i64>; N] {
-        if let Some(out) = self.on_gpu(&jobs, x, count) {
-            if let Ok(out) = out.try_into() {
-                return out;
-            }
-        }
+    /// sum shifted right by the matrix's shift (rounded).
+    fn matmuls<const N: usize>(&self, jobs: [(Weight, u32); N], x: &Arc<Vec<i32>>, count: usize) -> [Vec<i64>; N] {
         jobs.map(|(weight, shift)| self.pool().matmul(&self.model, weight, x, count, shift))
-    }
-
-    /// [`Session::matmuls`] on the GPU, or `None` if there is none. The GPU computes
-    /// the same wrapping sums as the CPU. If it fails, the session uses the CPU from
-    /// then on.
-    fn on_gpu(&mut self, jobs: &[(Weight, u32)], x: &[i32], count: usize) -> Option<Vec<Vec<i64>>> {
-        // A GPU round trip takes a few hundred microseconds, more than the CPU needs
-        // for one input vector unless the matrices are very large.
-        let size: usize = jobs.iter().map(|&(weight, _)| weight.get(&self.model).len()).sum();
-        if count < GPU_MIN_COUNT && size < GPU_MIN_SIZE {
-            return None;
-        }
-        let out = self.gpu.as_mut()?.matmul(jobs, x, count);
-        if out.is_none() {
-            self.gpu = None;
-            self.use_gpu = false;
-        }
-        out
-    }
-
-    /// [`mlp_hidden`] of every pair of gate and up projections, in parallel.
-    fn mlp_hidden_all(&self, gate_up: Vec<Vec<i64>>) -> Vec<i64> {
-        const CHUNK: usize = 1 << 14;
-        let [gate, up]: [Vec<i64>; 2] = gate_up.try_into().expect("two products");
-        let n = gate.len();
-        let (gate, up) = (Arc::new(gate), Arc::new(up));
-        self.pool().map(n.div_ceil(CHUNK), n > CHUNK, true, move |block, out| {
-            let range = block * CHUNK..((block + 1) * CHUNK).min(n);
-            out.extend(gate[range.clone()].iter().zip(&up[range]).map(|(&g, &u)| mlp_hidden(g, u)));
-        })
     }
 
     /// RMSNorm of every position of the residual stream, in parallel when there are
@@ -670,15 +581,6 @@ impl Session {
         }
 
         let qkv = Arc::new(qkv);
-        let out = match self.gpu.as_mut().filter(|_| count >= GPU_DELTA_MIN) {
-            Some(gpu) => delta_on_gpu(gpu, pool, &m, l, count, &qkv, &z, &a, &b, memory),
-            None => None,
-        };
-        if let Some(out) = out {
-            let [out] = self.matmuls([(Weight::Out(l), TO_RESIDUAL)], &Arc::new(out), count);
-            return out;
-        }
-
         // The heads are independent of each other, so they run in parallel. A head
         // reads the old memory and builds the new one in a buffer of its own, which
         // makes it a pure function; the first finished copy of each head is kept.

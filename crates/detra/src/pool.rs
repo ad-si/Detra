@@ -8,7 +8,7 @@
 //! short ones per token) and sleep when no work arrives.
 
 use crate::fixed::rshift_round;
-use crate::model::{Mixer, Model, Tensor};
+use crate::model::{Compact, Mixer, Model, Tensor};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -84,7 +84,10 @@ fn dot_packed(row: &[i16], x: &[i32], shift: u32) -> i64 {
 enum Rows<'a> {
     Wide(&'a [i32]),
     Packed(&'a [i16]),
-    /// Packed rows decoded once because they are about to be used several times.
+    /// Rows of a compact matrix, the first of them being row `from` of it.
+    Compact { matrix: &'a Compact, from: usize },
+    /// Packed or compact rows decoded once because they are about to be used several
+    /// times.
     Decoded(Vec<i32>),
 }
 
@@ -96,6 +99,8 @@ impl<'a> Rows<'a> {
                 Rows::Decoded(w[from * cols..to * cols].iter().map(|&p| Tensor::unpack(p)).collect())
             }
             Tensor::Packed(w) => Rows::Packed(&w[from * cols..to * cols]),
+            Tensor::Compact(c) if decode => Rows::Decoded(c.rows(from, to)),
+            Tensor::Compact(c) => Rows::Compact { matrix: c, from },
         }
     }
 
@@ -105,6 +110,7 @@ impl<'a> Rows<'a> {
             Rows::Wide(w) => dot(&w[r * cols..(r + 1) * cols], x, shift),
             Rows::Decoded(w) => dot(&w[r * cols..(r + 1) * cols], x, shift),
             Rows::Packed(w) => dot_packed(&w[r * cols..(r + 1) * cols], x, shift),
+            Rows::Compact { matrix, from } => rshift_round(matrix.dot(from + r, x), shift),
         }
     }
 }
@@ -341,7 +347,7 @@ impl Pool {
         let values = self.map(blocks, parallel, true, move |block, out| {
             let from = block * rows_per_block;
             let to = (from + rows_per_block).min(n_rows);
-            // With several input vectors a packed row is decoded once and reused.
+            // With several input vectors a packed or compact row is decoded once and reused.
             let w = Rows::new(weight.get(&model), from, to, cols, count > 1);
             let w2 = second.map(|s| Rows::new(s.get(&model), from, to, cols, count > 1));
             let (base, rows) = (out.len(), to - from);

@@ -1,4 +1,4 @@
-//! Model file format (`.dllm`, version 5). Integers are little-endian `u32`/`i32`
+//! Model file format (`.dllm`, version 6). Integers are little-endian `u32`/`i32`
 //! unless noted.
 //!
 //! ```text
@@ -32,16 +32,34 @@
 //! Vectors (norm weights, `conv`, `a_exp`, `dt_bias`, RoPE tables) are plain `i32`.
 //! Every matrix (`tok_emb`, `wcls` and all `w*` tensors) starts with a `u32` encoding:
 //! 0 = `i32` values; 1 = packed `i16` values, where `p` stands for the value
-//! `(p >> 5) << (p & 31)` (arithmetic right shift, then a left shift in 32 bits).
-//! Packing is lossless for the values it is used for and only saves space and time:
-//! the two encodings of the same values give the same results.
+//! `(p >> 5) << (p & 31)` (arithmetic right shift, then a left shift in 32 bits);
+//! 2 = 12 bits per value (see [`Compact`]), only for matrices whose rows have a
+//! multiple of 32 columns:
+//!
+//! ```text
+//! u32 n_exceptions
+//! mantissas   u8[n]                      per value: sign (bit 7), fraction (bits 0..7)
+//! exponents   u8[n / 2]                  per value 4 bits, value 2i in the low half of byte i
+//! bases       u8[n / 32]                 per block of 32 values, at most 10
+//! row_start   u32[rows + 1]              exceptions of row r: row_start[r]..row_start[r + 1]
+//! columns     u32[n_exceptions]          increasing within each row
+//! values      i32[n_exceptions]
+//! ```
+//!
+//! Exponent 15 marks a zero (mantissa 0) or an exception (any other mantissa), whose
+//! value is in the exception list; every exception is marked and every mark has an
+//! exception. Any other exponent `x` stands for `±(128 + fraction) * 2^(base + x - 7)`
+//! (minus if the sign is set), which must be an integer: fraction bits that would fall
+//! below the units are zero.
+//! The encodings are lossless and only save space and time: the same values give the
+//! same results in any of them.
 //! `q_rows = n_heads * head_dim * (1 + out_gate)`, `kv_rows = n_kv_heads * head_dim`,
 //! `K = lin_k_heads * lin_k_dim`, `V = lin_v_heads * lin_v_dim`. Value head `h` of a gated
 //! delta layer uses query and key head `h / (lin_v_heads / lin_k_heads)`.
 //! Norm weights are the effective multipliers (any `1 + w` is already applied).
 //!
-//! Version 4 files are read as well: they have no `lin_v_heads` field, which then equals
-//! `lin_k_heads`.
+//! Version 5 files (encodings 0 and 1 only) and version 4 files are read as well.
+//! Version 4 files have no `lin_v_heads` field, which then equals `lin_k_heads`.
 //!
 //! Tokenizer kind 0 (scored merges): `u32 byte_base`, then per token `u32 rank,
 //! u32 len, bytes`. Kind 1 (byte-level BPE): per token `u32 special, u32 len, bytes`;
@@ -59,15 +77,294 @@ use crate::{err, Error, Result};
 use std::io::{Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"DLLM";
-pub const VERSION: u32 = 5;
-/// The previous version, which is still read.
+pub const VERSION: u32 = 6;
+/// Older versions, which are still read.
+const VERSION_5: u32 = 5;
 const VERSION_4: u32 = 4;
 
-/// A matrix of Q24 values in one of the two encodings of the file format.
+/// A matrix of Q24 values in one of the encodings of the file format.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tensor {
     Wide(Vec<i32>),
     Packed(Vec<i16>),
+    Compact(Compact),
+}
+
+/// Values per block of a [`Compact`] matrix, which share a base exponent.
+pub const BLOCK: usize = 32;
+/// Largest base exponent: exponents stay at most 24, so that `(255 << e) >> 7` fits
+/// in 32 bits.
+const MAX_BASE: u8 = 10;
+/// The exponent that marks zeros and exceptions.
+const MARK: u8 = 15;
+
+/// A matrix with 12 bits per value (encoding 2 of the file format): 8 significant bits
+/// and an exponent relative to the base of the value's block. Values that do not fit
+/// (more significant bits, too large, or too small next to the largest of their block)
+/// are exceptions, stored as they are. Rows have a multiple of [`BLOCK`] columns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compact {
+    pub cols: usize,
+    /// Per value: sign (bit 7) and the 7 bits below the leading one.
+    pub mantissas: Vec<u8>,
+    /// Per value 4 bits, value 2i in the low half of byte i.
+    pub exponents: Vec<u8>,
+    /// Per block of [`BLOCK`] values.
+    pub bases: Vec<u8>,
+    /// The exceptions of row `r` are `row_start[r]..row_start[r + 1]`.
+    pub row_start: Vec<u32>,
+    pub columns: Vec<u32>,
+    pub values: Vec<i32>,
+}
+
+impl Compact {
+    /// The value of element `i`, or 0 if it is an exception.
+    #[inline(always)]
+    pub fn decode(&self, i: usize) -> i32 {
+        let x = (self.exponents[i / 2] >> (4 * (i % 2))) & 15;
+        decode(self.mantissas[i], x, self.bases[i / BLOCK])
+    }
+
+    /// Element `i`.
+    pub fn get(&self, i: usize) -> i32 {
+        let (row, col) = (i / self.cols, i % self.cols);
+        let x = (self.exponents[i / 2] >> (4 * (i % 2))) & 15;
+        if x == MARK && self.mantissas[i] != 0 {
+            let range = self.row_start[row] as usize..self.row_start[row + 1] as usize;
+            let at = self.columns[range.clone()].partition_point(|&c| (c as usize) < col);
+            return self.values[range.start + at];
+        }
+        self.decode(i)
+    }
+
+    /// Rows `from..to`, every element as it is.
+    pub fn rows(&self, from: usize, to: usize) -> Vec<i32> {
+        let mut out = vec![0; (to - from) * self.cols];
+        for (r, row) in (from..to).zip(out.chunks_exact_mut(self.cols)) {
+            self.decode_row(r, |start, w| row[start..start + w.len()].copy_from_slice(w));
+        }
+        for r in from..to {
+            for e in self.row_start[r] as usize..self.row_start[r + 1] as usize {
+                out[(r - from) * self.cols + self.columns[e] as usize] = self.values[e];
+            }
+        }
+        out
+    }
+
+    /// The wrapping sum of `row[c] * x[c]` over the elements of row `r`.
+    // Not inlined: in a caller's loops the decoding is compiled into slower code.
+    #[inline(never)]
+    pub fn dot(&self, r: usize, x: &[i32]) -> i64 {
+        let mut acc = 0i64;
+        self.decode_row(r, |start, w| {
+            let mut piece = 0i64;
+            for (&a, &b) in w.iter().zip(&x[start..start + w.len()]) {
+                piece = piece.wrapping_add(a as i64 * b as i64);
+            }
+            acc = acc.wrapping_add(piece);
+        });
+        for e in self.row_start[r] as usize..self.row_start[r + 1] as usize {
+            acc = acc.wrapping_add(self.values[e] as i64 * x[self.columns[e] as usize] as i64);
+        }
+        acc
+    }
+
+    /// The packed form of every element, if every exception can be packed.
+    pub fn packed(&self) -> Option<Vec<i16>> {
+        let mut out = vec![0i16; self.mantissas.len()];
+        let m = self.mantissas.as_chunks::<2>().0.as_chunks::<{ BLOCK / 2 }>().0;
+        let e = self.exponents.as_chunks::<{ BLOCK / 2 }>().0;
+        let out_blocks = out.as_chunks_mut::<2>().0.as_chunks_mut::<{ BLOCK / 2 }>().0;
+        for (((m, e), &base), out) in m.iter().zip(e).zip(&self.bases).zip(out_blocks) {
+            for ((&[m0, m1], &e), out) in m.iter().zip(e).zip(out) {
+                // `±(128 + fraction) * 2^(base + x - 7)` as a mantissa and a shift; below
+                // 2^7 the shifted-out bits are zero (see `validate`).
+                let pack = |m: u8, x: u8| -> i16 {
+                    let s = base + x;
+                    let magnitude = if x == MARK { 0 } else { (m | 128) as i16 >> (7 - s.min(7)) };
+                    let sign = ((m as i8) >> 7) as i16;
+                    (((magnitude ^ sign) - sign) << 5) | s.saturating_sub(7) as i16
+                };
+                *out = [pack(m0, e & 15), pack(m1, e >> 4)];
+            }
+        }
+        for r in 0..self.row_start.len() - 1 {
+            for e in self.row_start[r] as usize..self.row_start[r + 1] as usize {
+                out[r * self.cols + self.columns[e] as usize] = Tensor::pack_value(self.values[e])?;
+            }
+        }
+        Some(out)
+    }
+
+    /// Decode row `r` piece by piece: `f(start, values)` for the values of columns
+    /// `start..start + values.len()`, exceptions as 0.
+    ///
+    /// Written so that the compiler vectorises it: the exponents of a piece are
+    /// unpacked first, and a value is built as `±(128 + fraction) * 2^x` in 16-bit
+    /// halves before the shift by the block's base, which is the same for 32 values.
+    #[inline]
+    fn decode_row(&self, r: usize, mut f: impl FnMut(usize, &[i32])) {
+        const PIECE: usize = 8 * BLOCK;
+        let at = r * self.cols;
+        let mantissas = &self.mantissas[at..at + self.cols];
+        let exponents = &self.exponents[at / 2..(at + self.cols) / 2];
+        let bases = &self.bases[at / BLOCK..(at + self.cols) / BLOCK];
+        let (mut x, mut w) = ([0u8; PIECE], [0i32; PIECE]);
+        for start in (0..self.cols).step_by(PIECE) {
+            let n = PIECE.min(self.cols - start);
+            for (k, &e) in exponents[start / 2..(start + n) / 2].iter().enumerate() {
+                x[2 * k] = e & 15;
+                x[2 * k + 1] = e >> 4;
+            }
+            for b in 0..n / BLOCK {
+                let m = &mantissas[start + b * BLOCK..start + (b + 1) * BLOCK];
+                let x = &x[b * BLOCK..(b + 1) * BLOCK];
+                let w = &mut w[b * BLOCK..(b + 1) * BLOCK];
+                for k in 0..BLOCK {
+                    let magnitude = (if x[k] == MARK { 0 } else { m[k] | 128 }) as i16;
+                    let sign = ((m[k] as i8) >> 7) as i16;
+                    let power = ((1i16 << (x[k] & 15)) ^ sign) - sign;
+                    w[k] = magnitude as i32 * power as i32;
+                }
+                // Exact, see `validate`.
+                let base = bases[start / BLOCK + b];
+                if base >= 7 {
+                    w.iter_mut().for_each(|v| *v <<= base - 7);
+                } else {
+                    w.iter_mut().for_each(|v| *v >>= 7 - base);
+                }
+            }
+            f(start, &w[..n]);
+        }
+    }
+
+    /// The encoding of `values` (rows of `cols` columns), if it suits them: rows of a
+    /// multiple of [`BLOCK`] columns and at most one exception per 64 values.
+    pub fn encode(values: &[i32], cols: usize) -> Option<Compact> {
+        Compact::encode_iter(values.iter().copied(), values.len(), cols)
+    }
+
+    /// [`Compact::encode`] for `n` values from an iterator.
+    pub fn encode_iter(mut values: impl Iterator<Item = i32>, n: usize, cols: usize) -> Option<Compact> {
+        if cols == 0 || !cols.is_multiple_of(BLOCK) || !n.is_multiple_of(cols) {
+            return None;
+        }
+        let rows = n / cols;
+        let mut c = Compact {
+            cols,
+            mantissas: vec![0; n],
+            exponents: vec![0; n / 2],
+            bases: vec![0; n / BLOCK],
+            row_start: Vec::with_capacity(rows + 1),
+            columns: Vec::new(),
+            values: Vec::new(),
+        };
+        // The exponent (position of the leading one) and fraction of a value that has
+        // at most 8 significant bits and is below 2^25.
+        let fit = |v: i32| -> Option<(u8, u8)> {
+            let a = v.unsigned_abs();
+            if a == 0 {
+                return None;
+            }
+            let e = 31 - a.leading_zeros();
+            if e > 24 || (e > 7 && a & ((1 << (e - 7)) - 1) != 0) {
+                return None;
+            }
+            let fraction = if e >= 7 { a >> (e - 7) } else { a << (7 - e) } & 127;
+            Some((e as u8, fraction as u8 | if v < 0 { 128 } else { 0 }))
+        };
+        let mut block = [0i32; BLOCK];
+        for b in 0..n / BLOCK {
+            for v in &mut block {
+                *v = values.next()?;
+            }
+            let top = block.iter().filter_map(|&v| fit(v)).map(|(e, _)| e).max().unwrap_or(0);
+            let base = top.saturating_sub(MARK - 1).min(MAX_BASE);
+            c.bases[b] = base;
+            for (k, &v) in block.iter().enumerate() {
+                let i = b * BLOCK + k;
+                if i.is_multiple_of(cols) {
+                    c.row_start.push(c.columns.len() as u32);
+                }
+                let (x, m) = match fit(v) {
+                    Some((e, m)) if e >= base && e - base < MARK => (e - base, m),
+                    _ if v == 0 => (MARK, 0),
+                    _ => {
+                        c.columns.push((i % cols) as u32);
+                        c.values.push(v);
+                        (MARK, 1)
+                    }
+                };
+                c.mantissas[i] = m;
+                c.exponents[i / 2] |= x << (4 * (i % 2));
+            }
+        }
+        c.row_start.push(c.columns.len() as u32);
+        (c.columns.len() <= n / 64).then_some(c)
+    }
+
+    /// Check the invariants the decoders rely on.
+    fn validate(&self, rows: usize) -> Result<()> {
+        let n = rows * self.cols;
+        let ok = self.cols.is_multiple_of(BLOCK)
+            && self.mantissas.len() == n
+            && self.exponents.len() == n / 2
+            && self.bases.len() == n / BLOCK
+            && self.bases.iter().all(|&b| b <= MAX_BASE)
+            && self.row_start.len() == rows + 1
+            && self.row_start[0] == 0
+            && self.row_start.windows(2).all(|w| w[0] <= w[1])
+            && self.row_start[rows] as usize == self.columns.len()
+            && self.values.len() == self.columns.len();
+        if !ok {
+            return err("malformed compact tensor");
+        }
+        for r in 0..rows {
+            let columns = &self.columns[self.row_start[r] as usize..self.row_start[r + 1] as usize];
+            for (k, &c) in columns.iter().enumerate() {
+                let i = r * self.cols + c as usize;
+                if c as usize >= self.cols
+                    || (k > 0 && columns[k - 1] >= c)
+                    || (self.exponents[i / 2] >> (4 * (i % 2))) & 15 != MARK
+                    || self.mantissas[i] == 0
+                {
+                    return err("malformed compact tensor exception");
+                }
+            }
+        }
+        // Every mark of an exception has its entry, and no value has fraction bits
+        // below the units.
+        let (mut marks, mut inexact) = (0usize, 0u8);
+        let m = self.mantissas.as_chunks::<2>().0.as_chunks::<{ BLOCK / 2 }>().0;
+        let e = self.exponents.as_chunks::<{ BLOCK / 2 }>().0;
+        for ((m, e), &base) in m.iter().zip(e).zip(&self.bases) {
+            // Per pair of values, which share an exponent byte.
+            let mut block_marks = 0u8;
+            for (&[m0, m1], &e) in m.iter().zip(e) {
+                let (x0, x1) = (e & 15, e >> 4);
+                block_marks += (x0 == MARK && m0 != 0) as u8 + (x1 == MARK && m1 != 0) as u8;
+                let bits = |m: u8, x: u8| if x == MARK { 0 } else { m & (127 >> (base + x).min(7)) };
+                inexact |= bits(m0, x0) | bits(m1, x1);
+            }
+            marks += block_marks as usize;
+        }
+        if marks != self.columns.len() {
+            return err("compact tensor has marks without exceptions");
+        }
+        if inexact != 0 {
+            return err("compact tensor has a value that is not an integer");
+        }
+        Ok(())
+    }
+}
+
+/// The value of a mantissa `m` with exponent `x` above `base`; 0 for the mark.
+#[inline(always)]
+fn decode(m: u8, x: u8, base: u8) -> i32 {
+    let magnitude = ((128 | (m as u32 & 127)) << ((base + x) & 31)) >> 7;
+    let v = if x == MARK { 0 } else { magnitude as i32 };
+    let sign = -((m >> 7) as i32);
+    (v ^ sign) - sign
 }
 
 impl Tensor {
@@ -88,6 +385,14 @@ impl Tensor {
         (-1024..=1023).contains(&mantissa).then_some(((mantissa << 5) | shift as i32) as i16)
     }
 
+    /// Store `values` (rows of `cols` columns) in the smallest encoding that suits them.
+    pub fn encode(values: Vec<i32>, cols: usize) -> Tensor {
+        match Compact::encode(&values, cols) {
+            Some(c) => Tensor::Compact(c),
+            None => Tensor::pack(values),
+        }
+    }
+
     /// Store `values` packed if every one of them can be, otherwise as they are.
     pub fn pack(values: Vec<i32>) -> Tensor {
         match values.iter().map(|&v| Tensor::pack_value(v)).collect::<Option<Vec<i16>>>() {
@@ -100,6 +405,7 @@ impl Tensor {
         match self {
             Tensor::Wide(v) => v.len(),
             Tensor::Packed(v) => v.len(),
+            Tensor::Compact(c) => c.mantissas.len(),
         }
     }
 
@@ -111,6 +417,7 @@ impl Tensor {
         match self {
             Tensor::Wide(v) => v[i],
             Tensor::Packed(v) => Tensor::unpack(v[i]),
+            Tensor::Compact(c) => c.get(i),
         }
     }
 }
@@ -236,6 +543,7 @@ pub struct Model {
 struct Reader<R: Read> {
     inner: R,
     buf: Vec<u8>,
+    version: u32,
 }
 
 impl<R: Read> Reader<R> {
@@ -272,8 +580,43 @@ impl<R: Read> Reader<R> {
         Ok(out)
     }
 
-    fn tensor(&mut self, n: usize) -> Result<Tensor> {
+    /// `n` bytes into a vector that may be too large to allocate.
+    fn bytes_large(&mut self, n: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| Error("model does not fit in memory".into()))?;
+        out.resize(n, 0);
+        self.fill(&mut out)?;
+        Ok(out)
+    }
+
+    fn u32s(&mut self, n: usize) -> Result<Vec<u32>> {
+        Ok(self.i32s(n)?.into_iter().map(|v| v as u32).collect())
+    }
+
+    /// A matrix of `rows` by `cols` values.
+    fn tensor(&mut self, rows: usize, cols: usize) -> Result<Tensor> {
+        let n = mul(rows, cols)?;
         match self.u32()? {
+            2 if self.version >= VERSION => {
+                if !cols.is_multiple_of(BLOCK) {
+                    return err("compact tensor rows are not a multiple of 32 columns");
+                }
+                let exceptions = self.u32()? as usize;
+                if exceptions > n {
+                    return err("compact tensor has more exceptions than values");
+                }
+                let c = Compact {
+                    cols,
+                    mantissas: self.bytes_large(n)?,
+                    exponents: self.bytes_large(n / 2)?,
+                    bases: self.bytes_large(n / BLOCK)?,
+                    row_start: self.u32s(rows + 1)?,
+                    columns: self.u32s(exceptions)?,
+                    values: self.i32s(exceptions)?,
+                };
+                // Checked with the rest of the model by `validate`.
+                Ok(Tensor::Compact(c))
+            }
             0 => Ok(Tensor::Wide(self.i32s(n)?)),
             1 => {
                 const CHUNK: usize = 1 << 18;
@@ -363,6 +706,21 @@ impl<W: Write> Writer<'_, W> {
                 }
                 Ok(())
             }
+            Tensor::Compact(c) => {
+                self.u32(2)?;
+                self.u32(c.columns.len() as u32)?;
+                for plane in [&c.mantissas, &c.exponents, &c.bases] {
+                    for chunk in plane.chunks(Self::CAPACITY) {
+                        self.bytes(chunk)?;
+                    }
+                }
+                for list in [&c.row_start, &c.columns] {
+                    for &v in list.iter() {
+                        self.u32(v)?;
+                    }
+                }
+                self.i32s(&c.values)
+            }
         }
     }
 
@@ -384,6 +742,16 @@ fn check(name: &str, len: usize, want: usize) -> Result<()> {
         Ok(())
     } else {
         err(format!("{name} has {len} elements, expected {want}"))
+    }
+}
+
+/// Check the size of a matrix of `rows` by `cols` values.
+fn matrix(name: &str, tensor: &Tensor, rows: usize, cols: usize) -> Result<()> {
+    check(name, tensor.len(), mul(rows, cols)?)?;
+    match tensor {
+        Tensor::Compact(c) if c.cols != cols => err(format!("{name} has rows of {} columns, expected {cols}", c.cols)),
+        Tensor::Compact(c) => c.validate(rows),
+        _ => Ok(()),
     }
 }
 
@@ -414,6 +782,29 @@ impl Model {
 
     pub fn classifier(&self) -> &Tensor {
         self.wcls.as_ref().unwrap_or(&self.tok_emb)
+    }
+
+    /// Store compact matrices packed instead (or as they are if a value cannot be
+    /// packed). Products on the CPU are then about twice as fast, at 2 instead of 1.5
+    /// bytes per value; the GPU is fast with either. The results stay the same.
+    pub fn pack_compact(&mut self) {
+        let mut all = vec![&mut self.tok_emb];
+        all.extend(self.wcls.as_mut());
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                Mixer::Attention(a) => all.extend([&mut a.wq, &mut a.wk, &mut a.wv, &mut a.wo]),
+                Mixer::Delta(g) => all.extend([&mut g.w_qkv, &mut g.w_z, &mut g.w_b, &mut g.w_a, &mut g.w_out]),
+            }
+            all.extend([&mut l.w_gate, &mut l.w_up, &mut l.w_down]);
+        }
+        for tensor in all {
+            if let Tensor::Compact(c) = tensor {
+                *tensor = match c.packed() {
+                    Some(packed) => Tensor::Packed(packed),
+                    None => Tensor::Wide(c.rows(0, c.mantissas.len() / c.cols)),
+                };
+            }
+        }
     }
 
     /// Check the header fields. Run before any size is derived from them.
@@ -459,15 +850,15 @@ impl Model {
     pub fn validate(&self) -> Result<()> {
         self.validate_header(self.layers.len())?;
         let (d, h, v) = (self.dim, self.hidden_dim, self.vocab_size);
-        check("tok_emb", self.tok_emb.len(), mul(v, d)?)?;
+        matrix("tok_emb", &self.tok_emb, v, d)?;
         for l in &self.layers {
             check("norm1", l.norm1.len(), d)?;
             match &l.mixer {
                 Mixer::Attention(a) => {
-                    check("wq", a.wq.len(), mul(self.q_rows(), d)?)?;
-                    check("wk", a.wk.len(), mul(self.kv_rows(), d)?)?;
-                    check("wv", a.wv.len(), mul(self.kv_rows(), d)?)?;
-                    check("wo", a.wo.len(), mul(d, self.att_out())?)?;
+                    matrix("wq", &a.wq, self.q_rows(), d)?;
+                    matrix("wk", &a.wk, self.kv_rows(), d)?;
+                    matrix("wv", &a.wv, self.kv_rows(), d)?;
+                    matrix("wo", &a.wo, d, self.att_out())?;
                     let norm = if self.qk_norm { self.head_dim } else { 0 };
                     check("q_norm", a.q_norm.len(), norm)?;
                     check("k_norm", a.k_norm.len(), norm)?;
@@ -476,21 +867,21 @@ impl Model {
                     if self.lin_k_heads == 0 || self.lin_v_heads == 0 || self.lin_k_dim == 0 || self.lin_v_dim == 0 || self.conv_kernel == 0 {
                         return err("gated delta layer present but its dimensions are zero");
                     }
-                    check("w_qkv", g.w_qkv.len(), mul(self.conv_dim(), d)?)?;
-                    check("w_z", g.w_z.len(), mul(self.lin_v(), d)?)?;
-                    check("w_b", g.w_b.len(), mul(self.lin_v_heads, d)?)?;
-                    check("w_a", g.w_a.len(), mul(self.lin_v_heads, d)?)?;
+                    matrix("w_qkv", &g.w_qkv, self.conv_dim(), d)?;
+                    matrix("w_z", &g.w_z, self.lin_v(), d)?;
+                    matrix("w_b", &g.w_b, self.lin_v_heads, d)?;
+                    matrix("w_a", &g.w_a, self.lin_v_heads, d)?;
                     check("conv", g.conv.len(), mul(self.conv_dim(), self.conv_kernel)?)?;
                     check("a_exp", g.a_exp.len(), self.lin_v_heads)?;
                     check("dt_bias", g.dt_bias.len(), self.lin_v_heads)?;
                     check("gnorm", g.gnorm.len(), self.lin_v_dim)?;
-                    check("w_out", g.w_out.len(), mul(d, self.lin_v())?)?;
+                    matrix("w_out", &g.w_out, d, self.lin_v())?;
                 }
             }
             check("norm2", l.norm2.len(), d)?;
-            check("w_gate", l.w_gate.len(), mul(h, d)?)?;
-            check("w_up", l.w_up.len(), mul(h, d)?)?;
-            check("w_down", l.w_down.len(), mul(d, h)?)?;
+            matrix("w_gate", &l.w_gate, h, d)?;
+            matrix("w_up", &l.w_up, h, d)?;
+            matrix("w_down", &l.w_down, d, h)?;
         }
         check("final_norm", self.final_norm.len(), d)?;
         let rope = mul(self.seq_len, self.rotary_dim / 2)?;
@@ -501,7 +892,7 @@ impl Model {
             return err("RoPE table entry is outside [-1, 1]");
         }
         if let Some(w) = &self.wcls {
-            check("wcls", w.len(), mul(v, d)?)?;
+            matrix("wcls", w, v, d)?;
         }
         check("tokens", self.tokens.len(), v)?;
         if self.tokens.iter().any(|t| t.len() > 1 << 16) {
@@ -552,12 +943,13 @@ impl Model {
 
     /// Read a model from a stream. The stream must end exactly where the model ends.
     pub fn read(inner: impl Read) -> Result<Model> {
-        let mut r = Reader { inner, buf: Vec::new() };
+        let mut r = Reader { inner, buf: Vec::new(), version: 0 };
         if r.bytes(4)? != MAGIC {
             return err("not a DLLM model file");
         }
         let version = r.u32()?;
-        if version != VERSION && version != VERSION_4 {
+        r.version = version;
+        if version != VERSION && version != VERSION_5 && version != VERSION_4 {
             return err(format!("unsupported model version {version} (expected {VERSION})"));
         }
         let mut m = Model {
@@ -617,31 +1009,31 @@ impl Model {
         let layer_types = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<u32>>>()?;
 
         let (d, h, v) = (m.dim, m.hidden_dim, m.vocab_size);
-        m.tok_emb = r.tensor(mul(v, d)?)?;
+        m.tok_emb = r.tensor(v, d)?;
         for layer_type in layer_types {
             let norm1 = r.i32s(d)?;
             let mixer = match layer_type {
                 0 => {
                     let norm = if m.qk_norm { m.head_dim } else { 0 };
                     Mixer::Attention(Attention {
-                        wq: r.tensor(mul(m.q_rows(), d)?)?,
-                        wk: r.tensor(mul(m.kv_rows(), d)?)?,
-                        wv: r.tensor(mul(m.kv_rows(), d)?)?,
-                        wo: r.tensor(mul(d, m.att_out())?)?,
+                        wq: r.tensor(m.q_rows(), d)?,
+                        wk: r.tensor(m.kv_rows(), d)?,
+                        wv: r.tensor(m.kv_rows(), d)?,
+                        wo: r.tensor(d, m.att_out())?,
                         q_norm: r.i32s(norm)?,
                         k_norm: r.i32s(norm)?,
                     })
                 }
                 1 => Mixer::Delta(Delta {
-                    w_qkv: r.tensor(mul(m.conv_dim(), d)?)?,
-                    w_z: r.tensor(mul(m.lin_v(), d)?)?,
-                    w_b: r.tensor(mul(m.lin_v_heads, d)?)?,
-                    w_a: r.tensor(mul(m.lin_v_heads, d)?)?,
+                    w_qkv: r.tensor(m.conv_dim(), d)?,
+                    w_z: r.tensor(m.lin_v(), d)?,
+                    w_b: r.tensor(m.lin_v_heads, d)?,
+                    w_a: r.tensor(m.lin_v_heads, d)?,
                     conv: r.i32s(mul(m.conv_dim(), m.conv_kernel)?)?,
                     a_exp: r.i32s(m.lin_v_heads)?,
                     dt_bias: r.i32s(m.lin_v_heads)?,
                     gnorm: r.i32s(m.lin_v_dim)?,
-                    w_out: r.tensor(mul(d, m.lin_v())?)?,
+                    w_out: r.tensor(d, m.lin_v())?,
                 }),
                 other => return err(format!("unknown layer type {other}")),
             };
@@ -649,9 +1041,9 @@ impl Model {
                 norm1,
                 mixer,
                 norm2: r.i32s(d)?,
-                w_gate: r.tensor(mul(h, d)?)?,
-                w_up: r.tensor(mul(h, d)?)?,
-                w_down: r.tensor(mul(d, h)?)?,
+                w_gate: r.tensor(h, d)?,
+                w_up: r.tensor(h, d)?,
+                w_down: r.tensor(d, h)?,
             });
         }
         m.final_norm = r.i32s(d)?;
@@ -659,7 +1051,7 @@ impl Model {
         m.rope_cos = r.i32s(rope)?;
         m.rope_sin = r.i32s(rope)?;
         if !shared {
-            m.wcls = Some(r.tensor(mul(v, d)?)?);
+            m.wcls = Some(r.tensor(v, d)?);
         }
 
         let token = |r: &mut Reader<_>| -> Result<(u32, Vec<u8>)> {

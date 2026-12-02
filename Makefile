@@ -48,6 +48,10 @@ test: ## Run unit tests and the synthetic-model determinism tests (debug and rel
 	cargo test --locked
 	cargo test --locked --release
 
+.PHONY: bench
+bench: $(QWEN) ## Time prompt processing (512 tokens) and generation (64 tokens) of QWEN_MODEL
+	cargo run --release --locked --quiet -p detra-dev --bin bench -- $(QWEN) 512 64 5
+
 .PHONY: lint
 lint: ## Clippy, plus a check that the engine crate contains no floating point
 	cargo clippy --locked --all-targets -- -D warnings

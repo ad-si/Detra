@@ -57,7 +57,7 @@ pub const RELEASES: [Release; 3] = [
                 sha256: "aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1",
             },
         ],
-        sha256: "ddb68c247514e73b9ee90158ae3dc7dcbed328681b22d8eee14fcbacfdcd24a5",
+        sha256: "f876af0d96bd6ac5c147cd74aa58c37115671afdb646e09cc214bff5d172b942",
     },
     Release {
         name: "qwen3.5-0.8b",
@@ -83,7 +83,7 @@ pub const RELEASES: [Release; 3] = [
                 sha256: "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696",
             },
         ],
-        sha256: "cc9ab7de7bc1d56034462f542d3ff8588f0538981945686be54f9552cb47f862",
+        sha256: "5c8aeb6d3436e3485eb43513477bdea1cb00f8758a5a11b23184a68e552c6683",
     },
     Release {
         name: "qwen3.5-4b",
@@ -115,7 +115,7 @@ pub const RELEASES: [Release; 3] = [
                 sha256: "cb544bd9bfae93dc59b0f22b292f5933573854a7f9b97835c67060d7d910e188",
             },
         ],
-        sha256: "79e0d5bb3f57f69ff50ced5523c78b35c1e2278784e412c8368a04a77f991ea2",
+        sha256: "8f7c7224a7e9e6eb30b5f0dc076570e21b83a5f13de2f06fbff8ce0bcdde6858",
     },
 ];
 

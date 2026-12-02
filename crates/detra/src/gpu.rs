@@ -38,6 +38,10 @@ impl Gpu {
         None
     }
 
+    pub fn usable(_model: &Model) -> bool {
+        false
+    }
+
     pub fn matmul(&mut self, _jobs: &[(Weight, u32)], _x: &[i32], _count: usize) -> Option<Vec<Vec<i64>>> {
         None
     }
@@ -53,11 +57,23 @@ impl Gpu {
     }
 }
 
-/// Address, size in bytes and encoding of a matrix.
-fn data(tensor: &Tensor) -> (*const u8, usize, bool) {
+/// Address and size in bytes of the parts of a matrix in memory: its elements, or the
+/// planes and exception lists of a compact matrix.
+fn parts(tensor: &Tensor) -> Vec<(*const u8, usize)> {
+    fn part<T>(v: &[T]) -> (*const u8, usize) {
+        (v.as_ptr().cast(), size_of_val(v))
+    }
     match tensor {
-        Tensor::Wide(v) => (v.as_ptr().cast(), v.len() * 4, false),
-        Tensor::Packed(v) => (v.as_ptr().cast(), v.len() * 2, true),
+        Tensor::Wide(v) => vec![part(v)],
+        Tensor::Packed(v) => vec![part(v)],
+        Tensor::Compact(c) => vec![
+            part(&c.mantissas),
+            part(&c.exponents),
+            part(&c.bases),
+            part(&c.row_start),
+            part(&c.columns),
+            part(&c.values),
+        ],
     }
 }
 
@@ -78,7 +94,7 @@ fn matrices(model: &Model) -> Vec<&Tensor> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod metal {
-    use super::{data, matrices};
+    use super::{matrices, parts};
     use crate::engine::LayerState;
     use crate::fixed::isqrt_u128;
     use crate::model::{Mixer, Model, Tensor};
@@ -483,8 +499,56 @@ inline int unpack(short p) {
     return int(uint(int(p) >> 5) << uint(int(p) & 31));
 }
 
-inline int load(const device short *w, ulong i) { return unpack(w[i]); }
-inline int load(const device int *w, ulong i) { return w[i]; }
+// Weights are passed as a pointer to their first element (short: packed, int: wide)
+// or as a Compact (model::Compact). load8 and load1 read elements by index, with the
+// exceptions of a compact matrix as 0 (`extra` adds their products); load reads one
+// element (row, col) as it is.
+
+struct Compact {
+    const device uchar *mant;
+    const device uchar *exp;
+    const device uchar *base;
+    const device uint *row_start;
+    const device uint *col;
+    const device int *val;
+};
+
+// model::decode.
+inline int decode(uint m, uint x, uint base) {
+    int v = x == 15 ? 0 : int(((128 | (m & 127)) << ((base + x) & 31)) >> 7);
+    return (m & 128) ? -v : v;
+}
+
+inline int load(const device short *w, uint row, uint col, uint cols) { return unpack(w[ulong(row) * cols + col]); }
+inline int load(const device int *w, uint row, uint col, uint cols) { return w[ulong(row) * cols + col]; }
+inline int load(Compact w, uint row, uint col, uint cols) {
+    const ulong i = ulong(row) * cols + col;
+    const uint m = w.mant[i], x = (w.exp[i / 2] >> (4 * (i % 2))) & 15;
+    if (x == 15 && m != 0) {
+        // An exception: find its column among those of the row.
+        uint lo = w.row_start[row], hi = w.row_start[row + 1];
+        while (hi - lo > 1) {
+            uint mid = (lo + hi) / 2;
+            if (w.col[mid] <= col) lo = mid; else hi = mid;
+        }
+        return w.val[lo];
+    }
+    return decode(m, x, w.base[i / 32]);
+}
+
+// Element i, exceptions of a compact matrix as 0.
+inline int load1(const device short *w, ulong i) { return unpack(w[i]); }
+inline int load1(const device int *w, ulong i) { return w[i]; }
+inline int load1(Compact w, ulong i) { return decode(w.mant[i], (w.exp[i / 2] >> (4 * (i % 2))) & 15, w.base[i / 32]); }
+
+// The exceptions of a row times x, every 32nd of them from `lane` on (wrapping).
+inline ulong extra(const device short *, uint, uint, const device int *) { return 0; }
+inline ulong extra(const device int *, uint, uint, const device int *) { return 0; }
+inline ulong extra(Compact w, uint row, uint lane, const device int *x) {
+    ulong acc = 0;
+    for (uint e = w.row_start[row] + lane; e < w.row_start[row + 1]; e += 32) acc += ulong(long(w.val[e]) * long(x[w.col[e]]));
+    return acc;
+}
 
 // Elements i..i+8, 16-byte aligned.
 inline void load8(const device short *w, ulong i, thread int *a) {
@@ -494,6 +558,11 @@ inline void load8(const device short *w, ulong i, thread int *a) {
         a[2 * k] = unpack(two.x);
         a[2 * k + 1] = unpack(two.y);
     }
+}
+inline void load8(Compact w, ulong i, thread int *a) {
+    const uint2 m = *(const device uint2 *)(w.mant + i);
+    const uint x = *(const device uint *)(w.exp + i / 2), base = w.base[i / 32];
+    for (uint k = 0; k < 8; k++) a[k] = decode(((k < 4 ? m.x : m.y) >> (8 * (k % 4))) & 255, (x >> (4 * k)) & 15, base);
 }
 inline void load8(const device int *w, ulong i, thread int *a) {
     const device int4 *v = (const device int4 *)(w + i);
@@ -509,19 +578,19 @@ inline ulong mac(ulong acc, int a, int b) { return acc + ulong(long(a) * long(b)
 
 // One SIMD group per weight row; each lane handles every 32nd column. Used for few
 // input vectors (at most 4), where reading the weights is what takes time.
-template <typename W>
-inline void gemv(const device W *w, const device int *x, device long *out, constant Params &p,
-                 uint row, uint lane) {
+template <typename P>
+inline void gemv(P w, const device int *x, device long *out, constant Params &p, uint row, uint lane) {
     if (row >= p.rows) return;
-    const device W *wr = w + p.offset + ulong(row) * p.cols;
+    const ulong at = ulong(row) * p.cols;
     ulong acc[4] = {0, 0, 0, 0};
+    for (uint t = 0; t < p.count && t < 4; t++) acc[t] = extra(w, row, lane, x + ulong(t) * p.cols);
     if (p.aligned) {
         // 8 columns per lane and step, two steps at a time.
         uint c = lane * 8;
         for (; c + 256 < p.cols; c += 512) {
             int a[8], a2[8], b[8];
-            load8(wr, c, a);
-            load8(wr, c + 256, a2);
+            load8(w, at + c, a);
+            load8(w, at + c + 256, a2);
             for (uint t = 0; t < 4; t++) {
                 if (t < p.count) {
                     load8(x, ulong(t) * p.cols + c, b);
@@ -533,7 +602,7 @@ inline void gemv(const device W *w, const device int *x, device long *out, const
         }
         if (c < p.cols) {
             int a[8], b[8];
-            load8(wr, c, a);
+            load8(w, at + c, a);
             for (uint t = 0; t < 4; t++) {
                 if (t < p.count) {
                     load8(x, ulong(t) * p.cols + c, b);
@@ -543,7 +612,7 @@ inline void gemv(const device W *w, const device int *x, device long *out, const
         }
     } else {
         for (uint c = lane; c < p.cols; c += 32) {
-            int a = load(wr, c);
+            int a = load1(w, at + c);
             for (uint t = 0; t < 4; t++) {
                 if (t < p.count) acc[t] = mac(acc[t], a, x[ulong(t) * p.cols + c]);
             }
@@ -560,19 +629,18 @@ inline void gemv(const device W *w, const device int *x, device long *out, const
 // 8 columns per step.
 #define GEMV1_ROWS 1
 #define GEMV1_SIMDS 8
-template <typename W>
-inline void gemv1(const device W *w, const device int *x, device long *out, constant Params &p,
-                  uint first, uint lane) {
+template <typename P>
+inline void gemv1(P w, const device int *x, device long *out, constant Params &p, uint first, uint lane) {
     ulong acc[GEMV1_ROWS];
-    for (uint r = 0; r < GEMV1_ROWS; r++) acc[r] = 0;
-    const device W *wr = w + p.offset + ulong(first) * p.cols;
+    for (uint r = 0; r < GEMV1_ROWS; r++) acc[r] = first + r < p.rows ? extra(w, first + r, lane, x) : 0;
+    const ulong at = ulong(first) * p.cols;
     for (uint c = lane * 8; c < p.cols; c += 256) {
         int b[8];
         load8(x, c, b);
         for (uint r = 0; r < GEMV1_ROWS; r++) {
             if (first + r < p.rows) {
                 int a[8];
-                load8(wr, ulong(r) * p.cols + c, a);
+                load8(w, at + ulong(r) * p.cols + c, a);
                 for (uint k = 0; k < 8; k++) acc[r] = mac(acc[r], a[k], b[k]);
             }
         }
@@ -589,7 +657,7 @@ kernel void gemv1_packed(const device short *w [[buffer(0)]], const device int *
                          uint group [[threadgroup_position_in_grid]],
                          uint simd [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
-    gemv1(w, x, out, p, (group * GEMV1_SIMDS + simd) * GEMV1_ROWS, lane);
+    gemv1(w + p.offset, x, out, p, (group * GEMV1_SIMDS + simd) * GEMV1_ROWS, lane);
 }
 
 kernel void gemv1_wide(const device int *w [[buffer(0)]], const device int *x [[buffer(1)]],
@@ -597,7 +665,27 @@ kernel void gemv1_wide(const device int *w [[buffer(0)]], const device int *x [[
                        uint group [[threadgroup_position_in_grid]],
                        uint simd [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
-    gemv1(w, x, out, p, (group * GEMV1_SIMDS + simd) * GEMV1_ROWS, lane);
+    gemv1(w + p.offset, x, out, p, (group * GEMV1_SIMDS + simd) * GEMV1_ROWS, lane);
+}
+
+#define COMPACT_ARGS const device uchar *exp [[buffer(4)]], const device uchar *base [[buffer(5)]], \
+    const device uint *row_start [[buffer(6)]], const device uint *col [[buffer(7)]], const device int *val [[buffer(8)]]
+#define COMPACT(mant) (Compact{mant, exp, base, row_start, col, val})
+
+kernel void gemv1_compact(const device uchar *w [[buffer(0)]], const device int *x [[buffer(1)]],
+                          device long *out [[buffer(2)]], constant Params &p [[buffer(3)]], COMPACT_ARGS,
+                          uint group [[threadgroup_position_in_grid]],
+                          uint simd [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    gemv1(COMPACT(w), x, out, p, (group * GEMV1_SIMDS + simd) * GEMV1_ROWS, lane);
+}
+
+kernel void gemv_compact(const device uchar *w [[buffer(0)]], const device int *x [[buffer(1)]],
+                         device long *out [[buffer(2)]], constant Params &p [[buffer(3)]], COMPACT_ARGS,
+                         uint group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    gemv(COMPACT(w), x, out, p, group * 8 + simd, lane);
 }
 
 kernel void gemv_packed(const device short *w [[buffer(0)]], const device int *x [[buffer(1)]],
@@ -605,7 +693,7 @@ kernel void gemv_packed(const device short *w [[buffer(0)]], const device int *x
                         uint group [[threadgroup_position_in_grid]],
                         uint simd [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
-    gemv(w, x, out, p, group * 8 + simd, lane);
+    gemv(w + p.offset, x, out, p, group * 8 + simd, lane);
 }
 
 kernel void gemv_wide(const device int *w [[buffer(0)]], const device int *x [[buffer(1)]],
@@ -613,7 +701,7 @@ kernel void gemv_wide(const device int *w [[buffer(0)]], const device int *x [[b
                       uint group [[threadgroup_position_in_grid]],
                       uint simd [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
-    gemv(w, x, out, p, group * 8 + simd, lane);
+    gemv(w + p.offset, x, out, p, group * 8 + simd, lane);
 }
 
 // A tile of TM * 16 rows by TN * 16 input vectors per threadgroup of 256 threads, each
@@ -625,8 +713,8 @@ kernel void gemv_wide(const device int *w [[buffer(0)]], const device int *x [[b
 #define BM (TM * 16)
 #define BN (TN * 16)
 
-template <typename W>
-inline void gemm(const device W *w, const device int *x, device long *out, constant Params &p,
+template <typename P>
+inline void gemm(P w, const device int *x, device long *out, constant Params &p,
                  uint2 group, uint tid, threadgroup int (*ws)[BM + 1], threadgroup int (*xs)[BN + 1]) {
     const uint row0 = group.x * BM, t0 = group.y * BN;
     const uint tr = tid % 16, tt = tid / 16;
@@ -636,7 +724,7 @@ inline void gemm(const device W *w, const device int *x, device long *out, const
     for (uint c0 = 0; c0 < p.cols; c0 += KC) {
         for (uint e = tid; e < BM * KC; e += 256) {
             uint r = e / KC, c = e % KC, col = c0 + c, row = row0 + r;
-            ws[c][r] = (row < p.rows && col < p.cols) ? load(w + p.offset, ulong(row) * p.cols + col) : 0;
+            ws[c][r] = (row < p.rows && col < p.cols) ? load(w, row, col, p.cols) : 0;
         }
         for (uint e = tid; e < BN * KC; e += 256) {
             uint r = e / KC, c = e % KC, col = c0 + c, t = t0 + r;
@@ -666,7 +754,7 @@ kernel void gemm_packed(const device short *w [[buffer(0)]], const device int *x
                         uint2 group [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
     threadgroup int ws[KC][BM + 1], xs[KC][BN + 1];
-    gemm(w, x, out, p, group, tid, ws, xs);
+    gemm(w + p.offset, x, out, p, group, tid, ws, xs);
 }
 
 kernel void gemm_wide(const device int *w [[buffer(0)]], const device int *x [[buffer(1)]],
@@ -674,7 +762,15 @@ kernel void gemm_wide(const device int *w [[buffer(0)]], const device int *x [[b
                       uint2 group [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup int ws[KC][BM + 1], xs[KC][BN + 1];
-    gemm(w, x, out, p, group, tid, ws, xs);
+    gemm(w + p.offset, x, out, p, group, tid, ws, xs);
+}
+
+kernel void gemm_compact(const device uchar *w [[buffer(0)]], const device int *x [[buffer(1)]],
+                         device long *out [[buffer(2)]], constant Params &p [[buffer(3)]], COMPACT_ARGS,
+                         uint2 group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup int ws[KC][BM + 1], xs[KC][BN + 1];
+    gemm(COMPACT(w), x, out, p, group, tid, ws, xs);
 }
 
 // ---------------------------------------------------------------------------------
@@ -693,20 +789,25 @@ struct Shape {
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 
 // Token embeddings into the residual stream (Q24 to Q32).
-template <typename W>
-inline void embed(const device W *emb, const device uint *tokens, device long *x, constant Shape &s, uint2 g, uint tid) {
+template <typename P>
+inline void embed(P emb, const device uint *tokens, device long *x, constant Shape &s, uint2 g, uint tid) {
     uint i = g.x * 256 + tid;
-    if (i < s.dim) x[ulong(g.y) * s.dim + i] = shl64(load(emb + s.offset, ulong(tokens[g.y]) * s.dim + i), 8);
+    if (i < s.dim) x[ulong(g.y) * s.dim + i] = shl64(load(emb, tokens[g.y], i, s.dim), 8);
 }
 
 kernel void embed_packed(constant Shape &s [[buffer(0)]], const device short *emb [[buffer(1)]],
                          const device uint *tokens [[buffer(2)]], device long *x [[buffer(3)]], POSITION) {
-    embed(emb, tokens, x, s, g, tid);
+    embed(emb + s.offset, tokens, x, s, g, tid);
 }
 
 kernel void embed_wide(constant Shape &s [[buffer(0)]], const device int *emb [[buffer(1)]],
                        const device uint *tokens [[buffer(2)]], device long *x [[buffer(3)]], POSITION) {
-    embed(emb, tokens, x, s, g, tid);
+    embed(emb + s.offset, tokens, x, s, g, tid);
+}
+
+kernel void embed_compact(constant Shape &s [[buffer(0)]], const device uchar *emb [[buffer(1)]],
+                          const device uint *tokens [[buffer(2)]], device long *x [[buffer(3)]], COMPACT_ARGS, POSITION) {
+    embed(COMPACT(emb), tokens, x, s, g, tid);
 }
 
 // engine::rmsnorm_residual. Every threadgroup computes the norm of its position and
@@ -977,10 +1078,14 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
         Mlp,
         Gemv1Packed,
         Gemv1Wide,
+        Gemv1Compact,
+        GemvCompact,
+        GemmCompact,
+        EmbedCompact,
     }
 
     /// Names and threads per threadgroup.
-    const KERNELS: [(&CStr, usize); 16] = [
+    const KERNELS: [(&CStr, usize); 20] = [
         (c"gemv_packed", GEMV_ROWS * 32),
         (c"gemv_wide", GEMV_ROWS * 32),
         (c"gemm_packed", 256),
@@ -997,6 +1102,10 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
         (c"mlp", GROUP),
         (c"gemv1_packed", GEMV1_SIMDS * 32),
         (c"gemv1_wide", GEMV1_SIMDS * 32),
+        (c"gemv1_compact", GEMV1_SIMDS * 32),
+        (c"gemv_compact", GEMV_ROWS * 32),
+        (c"gemm_compact", 256),
+        (c"embed_compact", GROUP),
     ];
 
     #[repr(C)]
@@ -1207,10 +1316,18 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
 
     /// A weight matrix as the GPU sees it.
     struct Matrix {
-        buffer: Id,
-        /// Index of the first element in the buffer.
+        /// Per part (see [`parts`]): buffer and byte offset of the part in it.
+        parts: Vec<(Id, usize)>,
+        /// Index of the first element in the buffer of a wide or packed matrix.
         offset: u32,
-        packed: bool,
+        encoding: Encoding,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Encoding {
+        Wide,
+        Packed,
+        Compact,
     }
 
     /// The state of one layer on the GPU. Buffers in pairs: the current state is in
@@ -1325,6 +1442,8 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
         flip: usize,
         /// Buffers reused from call to call, with their sizes.
         scratch: Vec<(Id, usize)>,
+        /// The buffers that show the GPU the matrices.
+        owned: Vec<Id>,
     }
 
     // The buffers are only used by the thread that currently owns the session.
@@ -1359,14 +1478,25 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
 
     impl Gpu {
         /// `None` if there is no usable GPU or the model does not fit the kernels.
-        pub fn new(model: &Arc<Model>) -> Option<Gpu> {
+        /// The shape of `m` if there is a GPU and it can run `m`.
+        fn supports(m: &Model) -> Option<(&'static Device, Shape)> {
             let device = Device::get()?;
-            let m = &**model;
-            let shape = Shape::new(m)?;
             let has_delta = m.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta(_)));
             if has_delta && m.lin_k_dim > DELTA_MAX_KD {
                 return None;
             }
+            Some((device, Shape::new(m)?))
+        }
+
+        /// Whether sessions that ask for the GPU will run `model` on it (unless
+        /// something fails later on, such as allocating its buffers).
+        pub fn usable(model: &Model) -> bool {
+            Gpu::supports(model).is_some()
+        }
+
+        pub fn new(model: &Arc<Model>) -> Option<Gpu> {
+            let m = &**model;
+            let (device, shape) = Gpu::supports(m)?;
             let mut gpu = Gpu {
                 device,
                 model: Arc::clone(model),
@@ -1377,6 +1507,7 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
                 layers: Vec::new(),
                 flip: 0,
                 scratch: Vec::new(),
+                owned: Vec::new(),
             };
             unsafe {
                 for tensor in matrices(m) {
@@ -1391,27 +1522,56 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
         /// memory, so the buffer covers the whole pages the matrix lies in and the
         /// matrix starts at an offset within it.
         unsafe fn wrap(&mut self, tensor: &Tensor) -> Option<()> {
-            let (ptr, len, packed) = data(tensor);
-            if self.matrices.contains_key(&(ptr as usize)) {
+            let all = parts(tensor);
+            let key = all[0].0 as usize;
+            if self.matrices.contains_key(&key) {
                 return Some(());
             }
             let page = getpagesize() as usize;
-            let start = ptr as usize / page * page;
-            let end = (ptr as usize + len).div_ceil(page) * page;
-            let element = if packed { 2 } else { 4 };
-            let offset = u32::try_from((ptr as usize - start) / element).ok()?;
-            let buffer: Id = msg!(self.device.device, "newBufferWithBytesNoCopy:length:options:deallocator:",
-                start as *mut c_void => *mut c_void, (end - start).max(page) => usize, SHARED => usize,
-                std::ptr::null_mut() => Id; Id);
-            if buffer.is_null() {
-                return None;
+            let mut wrapped: Vec<(Id, usize)> = Vec::new();
+            for (ptr, len) in all {
+                if len == 0 {
+                    // Never read: any buffer will do.
+                    wrapped.push(wrapped[0]);
+                    continue;
+                }
+                let start = ptr as usize / page * page;
+                let end = (ptr as usize + len).div_ceil(page) * page;
+                let buffer: Id = msg!(self.device.device, "newBufferWithBytesNoCopy:length:options:deallocator:",
+                    start as *mut c_void => *mut c_void, (end - start).max(page) => usize, SHARED => usize,
+                    std::ptr::null_mut() => Id; Id);
+                if buffer.is_null() {
+                    return None;
+                }
+                self.owned.push(buffer);
+                wrapped.push((buffer, ptr as usize - start));
             }
-            self.matrices.insert(ptr as usize, Matrix { buffer, offset, packed });
+            let (encoding, element) = match tensor {
+                Tensor::Wide(_) => (Encoding::Wide, 4),
+                Tensor::Packed(_) => (Encoding::Packed, 2),
+                Tensor::Compact(_) => (Encoding::Compact, 1),
+            };
+            let offset = if encoding == Encoding::Compact { 0 } else { u32::try_from(wrapped[0].1 / element).ok()? };
+            self.matrices.insert(key, Matrix { parts: wrapped, offset, encoding });
             Some(())
         }
 
+        /// Bind the elements of `matrix` at index `first` (the other parts of a compact
+        /// matrix go to indices 4, 5, ...).
+        unsafe fn bind(&self, batch: &Batch, matrix: &Matrix, first: usize) {
+            match matrix.encoding {
+                Encoding::Compact => {
+                    batch.buffer(matrix.parts[0].0, matrix.parts[0].1, first);
+                    for (i, &(buffer, offset)) in matrix.parts[1..].iter().enumerate() {
+                        batch.buffer(buffer, offset, 4 + i);
+                    }
+                }
+                _ => batch.buffer(matrix.parts[0].0, 0, first),
+            }
+        }
+
         fn matrix(&self, tensor: &Tensor) -> Option<&Matrix> {
-            self.matrices.get(&(data(tensor).0 as usize))
+            self.matrices.get(&(parts(tensor)[0].0 as usize))
         }
 
         /// Copy the model's vectors into one buffer.
@@ -1488,10 +1648,14 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
             }
             let matrix = self.matrix(tensor)?;
             let rows = tensor.len() / cols;
-            // Element offsets of the first row and of the input, both 16-byte aligned?
-            let element = if matrix.packed { 2 } else { 4 };
-            let aligned =
-                cols.is_multiple_of(8) && (matrix.offset as usize * element).is_multiple_of(16) && input.1.is_multiple_of(16);
+            // Rows and the input start 16-byte aligned (the planes of a compact matrix 8
+            // and 4 bytes)?
+            let first = match matrix.encoding {
+                Encoding::Wide => matrix.offset as usize * 4,
+                Encoding::Packed => matrix.offset as usize * 2,
+                Encoding::Compact => matrix.parts[0].1 % 8 + matrix.parts[1].1 % 4,
+            };
+            let aligned = cols.is_multiple_of(8) && first.is_multiple_of(16) && input.1.is_multiple_of(16);
             let params = Params {
                 rows: u32::try_from(rows).ok()?,
                 cols: u32::try_from(cols).ok()?,
@@ -1501,19 +1665,22 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
                 mode: mode as u32,
                 aligned: aligned.into(),
             };
-            batch.buffer(matrix.buffer, 0, 0);
+            self.bind(batch, matrix, 0);
             batch.buffer(input.0, input.1, 1);
             batch.buffer(output.0, output.1, 2);
             batch.bytes(&params, 3);
             let gemm = count > GEMV_MAX;
             let one = count == 1 && aligned;
-            let kernel = match (gemm, matrix.packed) {
-                _ if one && matrix.packed => Kernel::Gemv1Packed,
-                _ if one => Kernel::Gemv1Wide,
-                (false, true) => Kernel::GemvPacked,
-                (false, false) => Kernel::GemvWide,
-                (true, true) => Kernel::GemmPacked,
-                (true, false) => Kernel::GemmWide,
+            let kernel = match (one, gemm, matrix.encoding) {
+                (true, _, Encoding::Packed) => Kernel::Gemv1Packed,
+                (true, _, Encoding::Wide) => Kernel::Gemv1Wide,
+                (true, _, Encoding::Compact) => Kernel::Gemv1Compact,
+                (false, false, Encoding::Packed) => Kernel::GemvPacked,
+                (false, false, Encoding::Wide) => Kernel::GemvWide,
+                (false, false, Encoding::Compact) => Kernel::GemvCompact,
+                (false, true, Encoding::Packed) => Kernel::GemmPacked,
+                (false, true, Encoding::Wide) => Kernel::GemmWide,
+                (false, true, Encoding::Compact) => Kernel::GemmCompact,
             };
             let pipeline = self.device.pipelines[kernel as usize];
             if one {
@@ -1736,8 +1903,15 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
             let mut batch = Batch::new(self.device.queue)?;
             let emb = self.matrix(&m.tok_emb)?;
             shape.offset = emb.offset;
-            let embed = if emb.packed { Kernel::EmbedPacked } else { Kernel::EmbedWide };
-            self.op(&batch, embed, &shape, &[(emb.buffer, 0), (tok, 0), (x, 0)], (groups(d), count));
+            let embed = match emb.encoding {
+                Encoding::Packed => Kernel::EmbedPacked,
+                Encoding::Wide => Kernel::EmbedWide,
+                Encoding::Compact => Kernel::EmbedCompact,
+            };
+            // Wide and packed matrices are found through `shape.offset`.
+            let first = if emb.encoding == Encoding::Compact { emb.parts[0] } else { (emb.parts[0].0, 0) };
+            self.bind(&batch, emb, 1);
+            self.op(&batch, embed, &shape, &[first, (tok, 0), (x, 0)], (groups(d), count));
             shape.offset = 0;
             for (l, (layer, state)) in m.layers.iter().zip(&self.layers).enumerate() {
                 if l > 0 && count >= SPLIT_MIN {
@@ -1844,8 +2018,8 @@ kernel void mlp(constant Shape &s [[buffer(0)]], const device long *gate [[buffe
         fn drop(&mut self) {
             unsafe {
                 self.release_layers();
-                for matrix in self.matrices.values() {
-                    release(matrix.buffer);
+                for &buffer in &self.owned {
+                    release(buffer);
                 }
                 release(self.vectors);
                 for &(buffer, _) in &self.scratch {
@@ -1967,6 +2141,30 @@ kernel void primitives(const device long *in [[buffer(0)]], device long *out [[b
                 cases.push(case);
                 // 128-bit values that are sign extensions of 64-bit ones.
                 cases.push([case[0], case[0] >> 63, case[2], case[2] >> 63]);
+            }
+            // Words made of 32-bit digits at the limits of their range.
+            let mut rng = crate::sample::Rng::new(6);
+            let mut digit = || match rng.next_u64() % 7 {
+                0 => 0,
+                1 => 1,
+                2 => u32::MAX,
+                3 => u32::MAX - 1,
+                4 => 1 << 31,
+                5 => (1 << 31) - 1,
+                _ => rng.next_u64() as u32,
+            } as i64;
+            for _ in 0..200_000 {
+                let mut word = || digit() | (digit() << 32);
+                cases.push([word(), word(), word(), word()]);
+            }
+            // Square roots around perfect squares, up to the largest 128-bit value.
+            let mut rng = crate::sample::Rng::new(7);
+            let mut roots = vec![0, 1, 2, 3, (1 << 16) - 1, 1 << 16, (1 << 32) - 1, 1 << 32, (1 << 63) - 1, 1 << 63, u64::MAX];
+            roots.extend((0..100_000).map(|k| rng.next_u64() >> (k % 64)));
+            for r in roots.into_iter().map(u128::from) {
+                for n in [r * r, (r * r).wrapping_sub(1), r * r + r, r * r + 2 * r] {
+                    cases.push([n as i64, (n >> 64) as i64, 1, 0]);
+                }
             }
             unsafe {
                 let pool = objc_autoreleasePoolPush();

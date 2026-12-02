@@ -3,6 +3,7 @@
 use detra::fixed::{parse_q16, ONE_Q16};
 use detra::chat::{chat_tokens, Role};
 use detra::engine::Session;
+use detra::gpu::Gpu;
 use detra::generate::{feed_prompt, generate, run_digest, sample_tokens, GenParams};
 use detra::server::parse_messages;
 use detra::model::Model;
@@ -42,7 +43,7 @@ pull:     downloads a model's checkpoint from Hugging Face (with curl), converts
           ~/.cache/huggingface/hub) with the right SHA-256 are used from there.
           Downloads are kept in $XDG_CACHE_HOME/detra (default ~/.cache/detra) until
           the model is installed. Needs disk space for the checkpoint and the converted
-          model (8.3 GB for qwen3.5-2b).
+          model (7.5 GB for qwen3.5-2b).
 convert:  converts a Hugging Face Qwen3.5 checkpoint directory (config.json,
           tokenizer.json, and model.safetensors or the shards listed in
           model.safetensors.index.json) and prints the SHA-256 of the result.
@@ -235,8 +236,10 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-/// Load a model; with `hash`, also return the SHA-256 of the file.
-fn load(explicit: Option<&String>, hash: bool) -> Result<(Arc<Model>, [u8; 32]), String> {
+/// Load a model; with `hash`, also return the SHA-256 of the file. `run` is `None` if
+/// the model will not be run, otherwise whether the GPU may be used: if it will not be,
+/// compact matrices are packed for the CPU.
+fn load(explicit: Option<&String>, hash: bool, run: Option<bool>) -> Result<(Arc<Model>, [u8; 32]), String> {
     let (path, name) = model_path(explicit)?;
     let file = std::fs::File::open(&path).map_err(|e| match name {
         Some(name) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -248,8 +251,11 @@ fn load(explicit: Option<&String>, hash: bool) -> Result<(Arc<Model>, [u8; 32]),
         inner: BufReader::with_capacity(1 << 20, file),
         hasher: hash.then(Sha256::new),
     };
-    let model = Model::read(&mut reader).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut model = Model::read(&mut reader).map_err(|e| format!("{}: {e}", path.display()))?;
     let id = reader.hasher.map_or([0; 32], Sha256::finalize);
+    if run.is_some_and(|gpu| !gpu || !Gpu::usable(&model)) {
+        model.pack_compact();
+    }
     Ok((Arc::new(model), id))
 }
 
@@ -281,7 +287,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             Ok(())
         }
         ("info", []) => {
-            let (m, id) = load(o.model.as_ref(), true)?;
+            let (m, id) = load(o.model.as_ref(), true, None)?;
             println!("sha256      {}", hex(&id));
             println!("dim         {}", m.dim);
             println!("hidden_dim  {}", m.hidden_dim);
@@ -292,7 +298,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         }
         ("generate", _) => {
             let prompt = prompt_bytes(&o, positional)?;
-            let (m, _) = load(o.model.as_ref(), false)?;
+            let (m, _) = load(o.model.as_ref(), false, Some(gpu))?;
             let params = GenParams {
                 max_new_tokens: max_tokens.unwrap_or(usize::MAX),
                 sample: o.sample,
@@ -334,7 +340,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 Some(path) if positional.is_empty() && o.prompt_file.is_none() => {
                     let body = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
                     let messages = parse_messages(&body).map_err(|e| format!("{path}: {e}"))?;
-                    let (m, _) = load(o.model.as_ref(), false)?;
+                    let (m, _) = load(o.model.as_ref(), false, Some(gpu))?;
                     let tokenizer = Tokenizer::new(&m);
                     let list: Vec<(Role, &[u8])> = messages.iter().map(|(r, c)| (*r, c.as_bytes())).collect();
                     let mut tokens = chat_tokens(&m, &tokenizer, &list).map_err(|e| e.to_string())?;
@@ -353,7 +359,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 Some(_) => return Err("give either --messages or a prompt".into()),
                 None => {
                     let prompt = prompt_bytes(&o, positional)?;
-                    let (m, _) = load(o.model.as_ref(), false)?;
+                    let (m, _) = load(o.model.as_ref(), false, Some(gpu))?;
                     let out = generate(&m, &prompt, &params, |step| {
                         if first_logits.is_none() && !step.logits.is_empty() {
                             first_logits = Some(step.logits.to_vec());
@@ -372,7 +378,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             Ok(())
         }
         ("digest", [prompts_path]) => {
-            let (m, id) = load(o.model.as_ref(), true)?;
+            let (m, id) = load(o.model.as_ref(), true, Some(gpu))?;
             let prompts = std::fs::read(prompts_path)
                 .map_err(|e| format!("{}: {e}", prompts_path.to_string_lossy()))?;
             let max_new_tokens = max_tokens.unwrap_or(48);
@@ -408,7 +414,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             Ok(())
         }
         ("serve", []) => {
-            let (m, id) = load(o.model.as_ref(), true)?;
+            let (m, id) = load(o.model.as_ref(), true, Some(gpu))?;
             if m.chat.is_none() {
                 return Err("this model has no chat template, so it cannot be served".into());
             }

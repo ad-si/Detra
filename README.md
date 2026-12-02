@@ -40,8 +40,12 @@ which varies with hardware, kernels, thread count, and batching.
 - No floating point anywhere in the engine crate (enforced by `make lint`).
   Weights are Q24 fixed point, activations and logits Q20,
   the residual stream Q32; probabilities and RoPE sin/cos are Q30.
-- Weights that came from 16-bit floats are stored in a lossless 16-bit encoding,
-  which halves the file size and the memory traffic without changing any result.
+- Weights that came from 16-bit floats are stored losslessly in 12 bits each
+  (8 significant bits and an exponent relative to their block of 32 weights;
+  the rare weights that do not fit are listed separately),
+  which cuts the file size and the memory traffic without changing any result.
+  Without the GPU they are converted to a 16-bit encoding when the model is loaded,
+  which the CPU multiplies about twice as fast.
 - Every operation that may overflow uses explicit wrapping arithmetic,
   so debug and release builds agree.
 - No dependence on pointer width, endianness, hash-map iteration order,
@@ -136,7 +140,7 @@ Checkpoint files that are already in a local Hugging Face cache
 as used by `transformers`, `mlx-lm`, vLLM and others)
 are used from there if their SHA-256 matches.
 It needs disk space for the checkpoint and the converted model
-(8.3 GB for `qwen3.5-2b`, 3.3 GB for `qwen3.5-0.8b`, 17.8 GB for `qwen3.5-4b`),
+(7.5 GB for `qwen3.5-2b`, 2.9 GB for `qwen3.5-0.8b`, 15.8 GB for `qwen3.5-4b`),
 and an interrupted download is resumed when the command runs again.
 Downloads are kept in `$XDG_CACHE_HOME/detra` (default `~/.cache/detra`)
 until the model is installed.
@@ -274,8 +278,8 @@ prompt processing is about 10× and generation 2–5× faster
 (measured on a busy machine: 2B about 260 vs. 25 tok/s prompt, 36–50 vs. 14 tok/s generation).
 Apple GPUs have no integer matrix units (their matrix instructions are floating-point only),
 so the GPU kernels use plain 64-bit integer multiply-adds,
-and a generated token on 2B takes about 13 ms of GPU time,
-10 ms of which go to reading the weights.
+and a generated token on 2B takes about 12 ms of GPU time,
+most of which goes to reading the weights.
 
 
 ## Related

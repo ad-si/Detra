@@ -16,7 +16,7 @@
 
 use crate::exact;
 use crate::json::{self, Value};
-use crate::model::{Attention, Chat, Delta, Layer, Mixer, Model, Tensor, Turn, Vocab};
+use crate::model::{Attention, Chat, Compact, Delta, Layer, Mixer, Model, Tensor, Turn, Vocab};
 use crate::tokenizer::Tokenizer;
 use crate::unicode_classes::CLASSES;
 use crate::{err, Error, Result};
@@ -187,7 +187,7 @@ impl Raw {
             .collect()
     }
 
-    /// A Q24 matrix, packed if every value can be.
+    /// A Q24 matrix (`shape` is rows, columns) in the smallest encoding that suits it.
     fn matrix(&self, shape: &[usize]) -> Result<Tensor> {
         self.expect(shape)?;
         let values = || self.bits().map(|b| scaled_f32(b, 24).filter(|v| v.unsigned_abs() < 1 << 31).map(|v| v as i32));
@@ -195,6 +195,10 @@ impl Raw {
         for v in values() {
             let Some(v) = v else { return err(format!("{}: value does not fit in Q24", self.name)) };
             packable &= Tensor::pack_value(v).is_some();
+        }
+        let n = shape.iter().product();
+        if let Some(c) = Compact::encode_iter(values().map(|v| v.unwrap_or(0)), n, shape[1]) {
+            return Ok(Tensor::Compact(c));
         }
         Ok(if packable {
             Tensor::Packed(values().map(|v| Tensor::pack_value(v.unwrap_or(0)).unwrap_or(0)).collect())

@@ -7,7 +7,7 @@ use detra::engine::Session;
 use detra::generate::{feed_prompt, run_digest, sample_tokens, GenParams};
 use detra::gpu::Gpu;
 use detra::pool::{Pool, Weight};
-use detra::model::{Attention, Chat, Delta, Layer, Mixer, Model, Tensor, Turn, Vocab};
+use detra::model::{Attention, Chat, Compact, Delta, Layer, Mixer, Model, Tensor, Turn, Vocab};
 use detra::sample::{Rng, SampleParams};
 use detra::sha256::{hex, sha256};
 use detra::tokenizer::Tokenizer;
@@ -118,7 +118,16 @@ fn qwen_like_grouped() -> Model {
 }
 
 fn qwen_like_with(lin_k_heads: usize, lin_v_heads: usize, seed: u64) -> Model {
-    let (dim, hidden_dim, seq_len) = (16usize, 24usize, 40usize);
+    qwen_like_shaped(lin_k_heads, lin_v_heads, seed, 16, 24)
+}
+
+/// Like [`qwen_like`], with rows of 32 and 64 columns, as compact matrices need.
+fn qwen_like_wide() -> Model {
+    qwen_like_shaped(2, 2, 0x3532, 32, 64)
+}
+
+fn qwen_like_shaped(lin_k_heads: usize, lin_v_heads: usize, seed: u64, dim: usize, hidden_dim: usize) -> Model {
+    let seq_len = 40usize;
     let (n_heads, n_kv_heads, head_dim, rotary_dim) = (4usize, 2usize, 8usize, 4usize);
     let (lin_k_dim, lin_v_dim, conv_kernel) = (4usize, 6usize, 3usize);
     let (key_dim, value_dim) = (lin_k_heads * lin_k_dim, lin_v_heads * lin_v_dim);
@@ -224,9 +233,10 @@ fn qwen_like_with(lin_k_heads: usize, lin_v_heads: usize, seed: u64) -> Model {
 #[test]
 fn file_format_roundtrip() {
     for (model, digest) in [
-        (llama_like(), "074897a352cbca9d7eb7553a4569746e5645a4bcd0f0bfabc4185920dfa6ba91"),
-        (qwen_like(), "de4070156f5b8b3e94c9af64f142c8df9ea4f902bba996c9b1f676b10b02b274"),
-        (qwen_like_grouped(), "bf83ede27a2fc1aa82e0870a2ec989fcd29759e5943bcb08a4e530ab73651d94"),
+        (llama_like(), "47e350caca9b0ea72ca761292b85638bddd99a878ccf31bf8b1e47f2ded22ddd"),
+        (qwen_like(), "e63cda358c7eb9265135b3e14e7fd78274970e4bd93e887b427ec5713bf8b861"),
+        (qwen_like_grouped(), "cb51e8d2a6ca129450446cd145d409b48aa4232d350162b4b772e6e9864280e0"),
+        (compact(with_exceptions(with_packable_weights(qwen_like_wide()))), "403b523417b60bfe911c0853e72cd93f3131db17fc16a0f6acbd301d425446bf"),
     ] {
         let bytes = model.to_bytes().unwrap();
         assert_eq!(Model::from_bytes(&bytes).unwrap(), model);
@@ -436,17 +446,26 @@ fn gpu_products_equal_cpu_products() {
         }
         model
     };
+    // Compact, with exceptions at the extremes of i32.
+    let mut extreme = with_exceptions(with_packable_weights(qwen_like_shaped(2, 2, 0x51, 32, 1024)));
+    for tensor in matrices(&mut extreme) {
+        let Tensor::Wide(values) = tensor else { panic!("expected an unpacked tensor") };
+        for (i, v) in values.iter_mut().enumerate().step_by(211) {
+            *v = if i % 2 == 0 { i32::MIN } else { i32::MAX };
+        }
+    }
     let models = [
         large(llama_like()),
         packed(with_packable_weights(large(llama_like()))),
         with_extreme_weights(large(llama_like()), 12),
+        compact(extreme),
     ];
     let mut rng = Rng::new(13);
     for model in models {
         let model = Arc::new(model);
         let Some(mut gpu) = gpu(&model) else { return };
         let pool = Pool::new(3);
-        for (weight, cols) in [(Weight::Gate(0), model.dim), (Weight::Down(1), 1000), (Weight::Classifier, model.dim)] {
+        for (weight, cols) in [(Weight::Gate(0), model.dim), (Weight::Down(1), model.hidden_dim), (Weight::Classifier, model.dim)] {
             for count in [1, 2, 4, 5, 63, 64, 65, 130] {
                 let x: Vec<i32> = (0..count * cols)
                     .map(|_| match rng.next_u64() % 6 {
@@ -478,6 +497,7 @@ fn gpu_does_not_change_the_result() {
         qwen_like(),
         qwen_like_grouped(),
         packed(with_packable_weights(qwen_like())),
+        compact(with_exceptions(with_packable_weights(qwen_like_wide()))),
         with_extreme_weights(qwen_like(), 14),
     ] {
         gpu(&Arc::new(model.clone()));
@@ -497,6 +517,7 @@ fn gpu_sessions_equal_cpu_sessions() {
         qwen_like(),
         qwen_like_grouped(),
         packed(with_packable_weights(qwen_like())),
+        compact(with_exceptions(with_packable_weights(qwen_like_wide()))),
         with_extreme_weights(qwen_like(), 14),
     ] {
         let model = Arc::new(model);
@@ -544,7 +565,7 @@ fn weight_tensors(model: &mut Model) -> Vec<&mut Vec<i32>> {
     fn wide(t: &mut Tensor) -> &mut Vec<i32> {
         match t {
             Tensor::Wide(v) => v,
-            Tensor::Packed(_) => panic!("expected an unpacked tensor"),
+            _ => panic!("expected an unpacked tensor"),
         }
     }
     let mut all = vec![wide(&mut model.tok_emb), &mut model.final_norm];
@@ -606,6 +627,129 @@ fn packed(mut model: Model) -> Model {
         assert!(matches!(tensor, Tensor::Packed(_)), "weights should be packable");
     }
     model
+}
+
+/// Every matrix of a model with the number of its columns.
+fn matrices_with_cols(model: &mut Model) -> Vec<(&mut Tensor, usize)> {
+    let (d, h, att_out, value_dim) = (model.dim, model.hidden_dim, model.att_out(), model.lin_v());
+    let mut all = vec![(&mut model.tok_emb, d)];
+    all.extend(model.wcls.as_mut().map(|w| (w, d)));
+    for layer in &mut model.layers {
+        all.extend([(&mut layer.w_gate, d), (&mut layer.w_up, d), (&mut layer.w_down, h)]);
+        match &mut layer.mixer {
+            Mixer::Attention(a) => all.extend([(&mut a.wq, d), (&mut a.wk, d), (&mut a.wv, d), (&mut a.wo, att_out)]),
+            Mixer::Delta(g) => {
+                all.extend([(&mut g.w_qkv, d), (&mut g.w_z, d), (&mut g.w_b, d), (&mut g.w_a, d), (&mut g.w_out, value_dim)])
+            }
+        }
+    }
+    all
+}
+
+/// Make every 97th matrix value one that a compact matrix keeps as an exception: more
+/// than 8 significant bits, above 2^25, or tiny next to its block.
+fn with_exceptions(mut model: Model) -> Model {
+    let mut rng = Rng::new(0xE7);
+    for tensor in matrices(&mut model) {
+        let Tensor::Wide(values) = tensor else { panic!("expected an unpacked tensor") };
+        for v in values.iter_mut().step_by(97) {
+            *v = match rng.next_u64() % 3 {
+                0 => 1 + 2 * (rng.next_u64() % 8) as i32,
+                1 => 3 << 24,
+                _ => rng.next_u64() as i32 >> 9,
+            };
+        }
+    }
+    model
+}
+
+/// The same model with every matrix stored in the smallest encoding that suits it.
+fn compact(mut model: Model) -> Model {
+    let mut any = false;
+    for (tensor, cols) in matrices_with_cols(&mut model) {
+        let Tensor::Wide(values) = std::mem::replace(tensor, Tensor::Wide(Vec::new())) else {
+            panic!("expected an unpacked tensor")
+        };
+        *tensor = Tensor::encode(values, cols);
+        any |= matches!(tensor, Tensor::Compact(_));
+    }
+    assert!(any, "some matrices should be compact");
+    model
+}
+
+/// The compact encoding is lossless, including its exceptions, and only the encoding:
+/// the same model in it gives the same results.
+#[test]
+fn compact_and_unpacked_models_agree() {
+    let model = with_exceptions(with_packable_weights(qwen_like_wide()));
+    let twin = compact(model.clone());
+    let bytes = twin.to_bytes().unwrap();
+    assert_eq!(Model::from_bytes(&bytes).unwrap(), twin);
+    for (a, b) in matrices(&mut twin.clone()).into_iter().zip(matrices(&mut model.clone())) {
+        assert_eq!((0..a.len()).map(|i| a.get(i)).collect::<Vec<_>>(), (0..b.len()).map(|i| b.get(i)).collect::<Vec<_>>());
+    }
+    assert_eq!(digests(twin.clone(), b"the and 12 then the", 1), digests(model.clone(), b"the and 12 then the", 1));
+    let cases = if cfg!(miri) { 4 } else { 40 };
+    let want = fuzz_digest(model, 23, cases);
+    assert_eq!(fuzz_digest(twin.clone(), 23, cases), want);
+    // Packed for the CPU, as `detra` does without a GPU. Not under Miri, where a 32-bit
+    // address space would run out; `compact_encoding` checks the packed values there.
+    let mut cpu = twin;
+    cpu.pack_compact();
+    assert!(matrices(&mut cpu).iter().all(|t| !matches!(t, Tensor::Compact(_))));
+    if !cfg!(miri) {
+        assert_eq!(fuzz_digest(cpu, 23, cases), want);
+    }
+}
+
+/// Compact values are integers: a fraction bit below the units is rejected.
+#[test]
+fn inexact_compact_values_are_rejected() {
+    let mut model = compact(with_packable_weights(qwen_like_wide()));
+    let c = matrices(&mut model)
+        .into_iter()
+        .find_map(|t| match t {
+            Tensor::Compact(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    let i = (0..c.mantissas.len()).find(|&i| (c.exponents[i / 2] >> (4 * (i % 2))) & 15 != 15).unwrap();
+    c.bases[i / 32] = 0;
+    c.exponents[i / 2] &= !(15 << (4 * (i % 2)));
+    c.mantissas[i] = 0x40;
+    // 2^0 * (128 + 64) / 128 = 1.5
+    assert_eq!(model.to_bytes().unwrap_err().0, "compact tensor has a value that is not an integer");
+}
+
+#[test]
+fn compact_encoding() {
+    // Every kind of value: zeros, 8 significant bits at every exponent, and exceptions.
+    let mut values = vec![0, 1, -1, 3, 255, -255, 256, 1 << 24, -(255 << 17), 127 << 10];
+    values.extend([i32::MIN, i32::MAX, 257, 1 << 25, 1]);
+    values.resize(64 * 32, 5 << 20);
+    let c = Compact::encode(&values, 64).expect("should be compact");
+    // The exceptions: i32::MIN, i32::MAX, 257, 1 << 25, and the values below 2^10 in
+    // the first block, whose largest values are near 2^24.
+    assert_eq!(c.columns.len(), 11);
+    assert_eq!((0..values.len()).map(|i| c.get(i)).collect::<Vec<_>>(), values);
+    assert_eq!(c.rows(0, 32), values);
+    let x: Vec<i32> = (0..64).map(|i| i * 7919 - 200_000).collect();
+    for r in 0..32 {
+        let want = values[r * 64..][..64].iter().zip(&x).fold(0i64, |a, (&w, &x)| a.wrapping_add(w as i64 * x as i64));
+        assert_eq!(c.dot(r, &x), want);
+    }
+    // Rows of other widths, and too many exceptions.
+    assert!(Compact::encode(&values, 48).is_none());
+    assert!(Compact::encode(&[i32::MAX; 64], 32).is_none());
+    assert!(matches!(Tensor::encode(vec![257; 64], 32), Tensor::Packed(_)));
+    assert!(matches!(Tensor::encode(vec![1025; 64], 32), Tensor::Wide(_)));
+    // Packing for the CPU: impossible with i32::MAX among the exceptions, otherwise
+    // the same values.
+    assert!(c.packed().is_none());
+    let packable: Vec<i32> = values.iter().map(|&v| if v == i32::MIN || v == i32::MAX { 7 } else { v }).collect();
+    let c = Compact::encode(&packable, 64).expect("should be compact");
+    let p = c.packed().expect("should be packable");
+    assert_eq!(p.iter().map(|&p| Tensor::unpack(p)).collect::<Vec<_>>(), packable);
 }
 
 /// Packing is only an encoding: the packed model gives the same results, through the
@@ -740,7 +884,8 @@ fn extreme_weights_have_fixed_digests() {
 fn corrupted_model_files_have_fixed_outcomes() {
     let mut all = detra::sha256::Sha256::new();
     let (mut loaded, mut rejected) = (0, 0);
-    for (model, seed) in [(llama_like(), 11), (qwen_like(), 12), (qwen_like_grouped(), 13)] {
+    let compact_model = compact(with_exceptions(with_packable_weights(qwen_like_wide())));
+    for (model, seed) in [(llama_like(), 11), (qwen_like(), 12), (qwen_like_grouped(), 13), (compact_model, 14)] {
         let bytes = model.to_bytes().unwrap();
         let mut rng = Rng::new(seed);
         for case in 0..400 {
@@ -780,7 +925,7 @@ fn corrupted_model_files_have_fixed_outcomes() {
         }
     }
     assert!(loaded > 100 && rejected > 100, "loaded {loaded}, rejected {rejected}");
-    assert_eq!(hex(&all.finalize()), "f5369199ac3bc36c3c7944c3ae1018d222215893ef63fb5f4b033fe959ae54e3");
+    assert_eq!(hex(&all.finalize()), "f8ed0d857444f0e5d07b6986b389bdd923ea7ed775045435f73e9b268801caaf");
 }
 
 #[test]

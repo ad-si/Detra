@@ -159,7 +159,7 @@ pub const RELEASES: [Release; 4] = [
                 sha256: "b62b0c4cd7e44edee103ee8f4fe225f246d5e768e07bfd5f25b63a8aa1fdd0c6",
             },
         ],
-        sha256: "TODO_CONVERTED_SHA256",
+        sha256: "d88a03dadfde02100d5ebaba35f312aa1c49c13d6b9831f57beaa2870d0bd812",
     },
 ];
 

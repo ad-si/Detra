@@ -142,7 +142,7 @@ Checkpoint files that are already in a local Hugging Face cache
 as used by `transformers`, `mlx-lm`, vLLM and others)
 are used from there if their SHA-256 matches.
 It needs disk space for the checkpoint and the converted model
-(7.5 GB for `qwen3.5-2b`, 2.9 GB for `qwen3.5-0.8b`, 15.8 GB for `qwen3.5-4b`),
+(7.5 GB for `qwen3.5-2b`, 2.9 GB for `qwen3.5-0.8b`, 15.8 GB for `qwen3.5-4b`, 33.1 GB for `qwen3.5-9b`),
 and an interrupted download is resumed when the command runs again.
 Downloads are kept in `$XDG_CACHE_HOME/detra` (default `~/.cache/detra`)
 until the model is installed.

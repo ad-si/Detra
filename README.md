@@ -288,15 +288,28 @@ most of which goes to reading the weights.
     for Qwen3-0.6B in Python / PyTorch.
     Integer-only from input ids to int32 logits,
     with a cuBLASLt int8 GEMM backend for CUDA and a CPU reference backend.
+- [ngaut/deterministic-llm] - Python / PyTorch wrapper that patches
+    Hugging Face models (GPT-2, Qwen3) with fixed-order kernels
+    for run-to-run and batch-invariant determinism on the same device.
 - [pelloran-inc/tritify] - Inference engine in Rust that runs LLMs
     (including Mixture-of-Experts) and Segment Anything 2.1
     in exact integer arithmetic for bit-identical output across CPU and GPU.
     Supports distributed inference and an OpenAI-compatible server.
+- [thinking-machines-lab/batch_invariant_ops] - PyTorch library that
+    swaps standard kernels (via `torch.Library`) for batch-invariant ones,
+    with an example of deterministic vLLM inference.
+    Companion to the blog post
+    [Defeating Nondeterminism in LLM Inference][tml-blog].
 - [tommasocerruti/detllm] - Python tool for checking whether LLM inference
     is reproducible on existing backends (Hugging Face transformers, vLLM).
     Measures run-to-run and batch-size variance, reports tiered guarantees,
     and writes a minimal repro pack when outputs diverge.
 
 [nathanrs/detllm]: https://github.com/nathanrs/detllm
+[ngaut/deterministic-llm]: https://github.com/ngaut/deterministic-llm
 [pelloran-inc/tritify]: https://github.com/pelloran-inc/tritify
+[thinking-machines-lab/batch_invariant_ops]:
+  https://github.com/thinking-machines-lab/batch_invariant_ops
+[tml-blog]:
+  https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/
 [tommasocerruti/detllm]: https://github.com/tommasocerruti/detllm

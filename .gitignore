@@ -3,3 +3,4 @@
 /models/*.dllm
 /.claude/settings.local.json
 /models/qwen3.5-*/
+__pycache__/
